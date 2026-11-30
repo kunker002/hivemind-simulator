@@ -313,7 +313,8 @@ public class FlightCommandSimulator {
      * 处理 flight_authority_grab 指令（同步，无进度事件）。
      */
     public Map<String, Object> handleFlightAuthorityGrab() {
-        log.info("flight_authority_grab 指令: 飞行控制权抢夺");
+        state.setControlMode(1);
+        log.info("flight_authority_grab 指令: 飞行控制权抢夺，controlMode=1");
         return Map.of("result", 0);
     }
 
@@ -439,13 +440,32 @@ public class FlightCommandSimulator {
                 targetLat, targetLng, targetElevation, interpHorizontalSpeed);
     }
 
-    /** 停止位置插值（fly_to_point_stop 悬停当前位置 / 任务完成，TC-FLY-035） */
-    private void stopFlightInterpolation() {
+    /** 停止位置插值（fly_to_point_stop 悬停当前位置 / 任务完成 / 手动接管，TC-FLY-035） */
+    public void stopFlightInterpolation() {
         interpActive = false;
         if (interpFuture != null) {
             interpFuture.cancel(false);
             interpFuture = null;
         }
+        state.setHorizontalSpeed(0.0);
+        state.setVerticalSpeed(0.0);
+        state.setSpeedX(0.0);
+        state.setSpeedY(0.0);
+    }
+
+    /**
+     * 手动飞行/急停/强降接管时中断当前自动指令飞行（fly_to_point/takeoff_to_point 插值与未触发的进度事件）。
+     */
+    public void interruptForManualTakeover() {
+        if (flyToPointProgressFuture != null) {
+            flyToPointProgressFuture.cancel(false);
+            flyToPointProgressFuture = null;
+        }
+        if (flyToPointOkFuture != null) {
+            flyToPointOkFuture.cancel(false);
+            flyToPointOkFuture = null;
+        }
+        stopFlightInterpolation();
     }
 
     /**

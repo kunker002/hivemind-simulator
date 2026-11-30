@@ -580,6 +580,81 @@
             color: #94a3b8;
         }
 
+        /* 手动飞行摇杆面板样式 */
+        .stick-telemetry {
+            display: grid;
+            grid-template-columns: repeat(4, 1fr);
+            gap: 6px;
+            background: #f8fafc;
+            border: 1px solid #e2e8f0;
+            border-radius: 6px;
+            padding: 8px;
+            margin-bottom: 10px;
+            text-align: center;
+        }
+        .stick-telemetry-item { display: flex; flex-direction: column; gap: 2px; }
+        .stick-telemetry-label { font-size: 11px; color: #64748b; }
+        .stick-telemetry-val { font-size: 13px; font-weight: 600; color: #0f172a; font-family: monospace; }
+        .stick-pads {
+            display: grid;
+            grid-template-columns: 1fr 1fr;
+            gap: 12px;
+            margin-top: 8px;
+        }
+        .stick-pad {
+            background: #f8fafc;
+            border: 1px solid #e2e8f0;
+            border-radius: 8px;
+            padding: 10px;
+            text-align: center;
+        }
+        .stick-pad-title {
+            font-size: 12px;
+            font-weight: 600;
+            color: #475569;
+            margin-bottom: 8px;
+        }
+        .stick-dpad {
+            display: grid;
+            grid-template-columns: repeat(3, 1fr);
+            gap: 6px;
+            max-width: 170px;
+            margin: 0 auto;
+        }
+        .stick-btn {
+            height: 40px;
+            border: 1px solid #cbd5e1;
+            border-radius: 6px;
+            background: #fff;
+            color: #1e293b;
+            font-size: 12px;
+            font-weight: 600;
+            cursor: pointer;
+            user-select: none;
+            touch-action: none;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            line-height: 1.1;
+            transition: all 0.1s;
+        }
+        .stick-btn:hover:not(:disabled) { border-color: #0ea5e9; color: #0284c7; background: #f0f9ff; }
+        .stick-btn.active { background: #0ea5e9; border-color: #0284c7; color: #fff; }
+        .stick-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+        .stick-btn small { font-size: 10px; font-weight: 400; opacity: 0.75; }
+        .stick-channels {
+            display: flex;
+            justify-content: space-between;
+            margin-top: 8px;
+            font-size: 11px;
+            color: #64748b;
+            font-family: monospace;
+            background: #f1f5f9;
+            padding: 4px 8px;
+            border-radius: 4px;
+        }
+
         /* v-cloak：Vue 挂载前隐藏模板，避免未样式化内容闪烁 */
         [v-cloak]{display:none}
         /* 加载占位：CSS/JS 加载期间显示，不依赖外部资源 */
@@ -747,14 +822,12 @@
     </el-dialog>
 
     <!-- 飞行控制 弹窗 -->
-    <el-dialog v-model="showFlightControlDialog" title="飞行控制" width="400px">
+    <el-dialog v-model="showFlightControlDialog" title="飞行控制" width="520px" @close="stopStickControl">
         <div class="ctrl-section">
             <div class="ctrl-section-header">飞行指令</div>
-            <div class="ctrl-grid">
+            <div class="ctrl-grid-3">
                 <el-button type="success" :disabled="!canTakeoff" @click="sendFlightCmd('takeoff_to_point')">一键起飞</el-button>
                 <el-button type="warning" :disabled="!canReturnHome" @click="sendFlightCmd('return_home')">返航</el-button>
-            </div>
-            <div class="ctrl-full" style="margin-top: 8px;">
                 <el-button :disabled="!canHover" @click="sendFlightCmd('fly_to_point_stop')">悬停</el-button>
             </div>
         </div>
@@ -766,6 +839,109 @@
             <div class="ctrl-grid">
                 <el-button type="success" :disabled="!canEnterDrc" @click="sendFlightCmd('drc_mode_enter')">进入 DRC</el-button>
                 <el-button type="danger" :disabled="!canExitDrc" @click="sendFlightCmd('drc_mode_exit')">退出 DRC</el-button>
+            </div>
+            <div class="ctrl-grid-3" style="margin-top: 8px;">
+                <el-button type="danger" plain size="small" :disabled="!canStickControl" @click="sendDrcAction('drone_emergency_stop', 'DRC 急停')">急停</el-button>
+                <el-button type="warning" plain size="small" :disabled="!canStickControl" @click="sendDrcAction('drc_force_landing', '强制降落')">强制降落</el-button>
+                <el-button type="warning" plain size="small" :disabled="!canStickControl" @click="sendDrcAction('drc_emergency_landing', '紧急降落')">紧急降落</el-button>
+            </div>
+        </div>
+        <div class="ctrl-section" style="margin-bottom: 0;">
+            <div class="ctrl-section-header" style="display: flex; align-items: center; justify-content: space-between;">
+                <span>手动飞行（stick_control）</span>
+                <div style="display: flex; align-items: center; gap: 10px;">
+                    <el-radio-group v-model="stickScale" size="small">
+                        <el-radio-button :value="0.3">低速</el-radio-button>
+                        <el-radio-button :value="0.6">中速</el-radio-button>
+                        <el-radio-button :value="1.0">全速</el-radio-button>
+                    </el-radio-group>
+                    <el-switch v-model="stickKeyboardEnabled" :disabled="!canStickControl" active-text="键盘" size="small"></el-switch>
+                </div>
+            </div>
+            <div class="stick-telemetry">
+                <div class="stick-telemetry-item">
+                    <span class="stick-telemetry-label">高度</span>
+                    <span class="stick-telemetry-val">{{ fmtStickNum(drcOsd.height ?? droneOsd.height, 1) }} m</span>
+                </div>
+                <div class="stick-telemetry-item">
+                    <span class="stick-telemetry-label">航向</span>
+                    <span class="stick-telemetry-val">{{ fmtStickNum(drcOsd.attitude_head ?? droneOsd.attitude_head, 0) }}°</span>
+                </div>
+                <div class="stick-telemetry-item">
+                    <span class="stick-telemetry-label">水平速度</span>
+                    <span class="stick-telemetry-val">{{ fmtStickNum(droneOsd.horizontal_speed, 1) }} m/s</span>
+                </div>
+                <div class="stick-telemetry-item">
+                    <span class="stick-telemetry-label">垂直速度</span>
+                    <span class="stick-telemetry-val">{{ fmtStickNum(drcOsd.speed_z ?? droneOsd.vertical_speed, 1) }} m/s</span>
+                </div>
+            </div>
+            <div v-if="!canStickControl" style="font-size: 12px; color: #94a3b8; margin-bottom: 6px;">
+                提示：需先「进入 DRC」后才可下发 stick_control 摇杆指令（在舱设备需先起飞出舱）。
+            </div>
+            <div class="stick-pads">
+                <div class="stick-pad">
+                    <div class="stick-pad-title">水平移动（Pitch / Roll）</div>
+                    <div class="stick-dpad">
+                        <div></div>
+                        <button type="button" class="stick-btn" :class="{ active: stickHeld.pitch > 0 }" :disabled="!canStickControl"
+                                @pointerdown.prevent="pressStick('pitch', 1)" @pointerup="releaseStick('pitch', 1)" @pointerleave="releaseStick('pitch', 1)" @pointercancel="releaseStick('pitch', 1)">
+                            前进<small>W</small>
+                        </button>
+                        <div></div>
+                        <button type="button" class="stick-btn" :class="{ active: stickHeld.roll < 0 }" :disabled="!canStickControl"
+                                @pointerdown.prevent="pressStick('roll', -1)" @pointerup="releaseStick('roll', -1)" @pointerleave="releaseStick('roll', -1)" @pointercancel="releaseStick('roll', -1)">
+                            左移<small>A</small>
+                        </button>
+                        <button type="button" class="stick-btn" :disabled="!canStickControl" @click="sendStickNeutral">
+                            悬停<small>Space</small>
+                        </button>
+                        <button type="button" class="stick-btn" :class="{ active: stickHeld.roll > 0 }" :disabled="!canStickControl"
+                                @pointerdown.prevent="pressStick('roll', 1)" @pointerup="releaseStick('roll', 1)" @pointerleave="releaseStick('roll', 1)" @pointercancel="releaseStick('roll', 1)">
+                            右移<small>D</small>
+                        </button>
+                        <div></div>
+                        <button type="button" class="stick-btn" :class="{ active: stickHeld.pitch < 0 }" :disabled="!canStickControl"
+                                @pointerdown.prevent="pressStick('pitch', -1)" @pointerup="releaseStick('pitch', -1)" @pointerleave="releaseStick('pitch', -1)" @pointercancel="releaseStick('pitch', -1)">
+                            后退<small>S</small>
+                        </button>
+                        <div></div>
+                    </div>
+                </div>
+                <div class="stick-pad">
+                    <div class="stick-pad-title">升降与偏航（Throttle / Yaw）</div>
+                    <div class="stick-dpad">
+                        <div></div>
+                        <button type="button" class="stick-btn" :class="{ active: stickHeld.throttle > 0 }" :disabled="!canStickControl"
+                                @pointerdown.prevent="pressStick('throttle', 1)" @pointerup="releaseStick('throttle', 1)" @pointerleave="releaseStick('throttle', 1)" @pointercancel="releaseStick('throttle', 1)">
+                            上升<small>↑</small>
+                        </button>
+                        <div></div>
+                        <button type="button" class="stick-btn" :class="{ active: stickHeld.yaw < 0 }" :disabled="!canStickControl"
+                                @pointerdown.prevent="pressStick('yaw', -1)" @pointerup="releaseStick('yaw', -1)" @pointerleave="releaseStick('yaw', -1)" @pointercancel="releaseStick('yaw', -1)">
+                            左转<small>←</small>
+                        </button>
+                        <button type="button" class="stick-btn" :disabled="!canStickControl" @click="sendStickNeutral">
+                            回中<small>0</small>
+                        </button>
+                        <button type="button" class="stick-btn" :class="{ active: stickHeld.yaw > 0 }" :disabled="!canStickControl"
+                                @pointerdown.prevent="pressStick('yaw', 1)" @pointerup="releaseStick('yaw', 1)" @pointerleave="releaseStick('yaw', 1)" @pointercancel="releaseStick('yaw', 1)">
+                            右转<small>→</small>
+                        </button>
+                        <div></div>
+                        <button type="button" class="stick-btn" :class="{ active: stickHeld.throttle < 0 }" :disabled="!canStickControl"
+                                @pointerdown.prevent="pressStick('throttle', -1)" @pointerup="releaseStick('throttle', -1)" @pointerleave="releaseStick('throttle', -1)" @pointercancel="releaseStick('throttle', -1)">
+                            下降<small>↓</small>
+                        </button>
+                        <div></div>
+                    </div>
+                </div>
+            </div>
+            <div class="stick-channels">
+                <span>Roll: {{ currentStickChannels.roll }}</span>
+                <span>Pitch: {{ currentStickChannels.pitch }}</span>
+                <span>Throttle: {{ currentStickChannels.throttle }}</span>
+                <span>Yaw: {{ currentStickChannels.yaw }}</span>
             </div>
         </div>
     </el-dialog>
@@ -2193,14 +2369,191 @@ createApp({
             }
         }
 
+        // ===== DRC 手动摇杆控飞（stick_control，5Hz 发送，支持按钮按住 + 键盘多键并发） =====
+        const STICK_NEUTRAL = 1024;
+        const STICK_MAX_OFFSET = 660;
+        const canStickControl = computed(() => monitorConnected.value && !!selectedDevice.value && drcState.value === 2);
+        const stickScale = ref(0.6);
+        const stickKeyboardEnabled = ref(true);
+        const stickHeld = reactive({ roll: 0, pitch: 0, throttle: 0, yaw: 0 });
+        const stickKeysDown = new Set();
+        let stickLoopTimer = null;
+
+        const currentStickChannels = computed(() => {
+            const offset = Math.round(STICK_MAX_OFFSET * stickScale.value);
+            return {
+                roll: STICK_NEUTRAL + stickHeld.roll * offset,
+                pitch: STICK_NEUTRAL + stickHeld.pitch * offset,
+                throttle: STICK_NEUTRAL + stickHeld.throttle * offset,
+                yaw: STICK_NEUTRAL + stickHeld.yaw * offset,
+            };
+        });
+
+        function fmtStickNum(v, digits) {
+            if (v === undefined || v === null || Number.isNaN(Number(v))) return '-';
+            return Number(v).toFixed(digits);
+        }
+
+        function hasActiveStickInput() {
+            return stickHeld.roll !== 0 || stickHeld.pitch !== 0 || stickHeld.throttle !== 0 || stickHeld.yaw !== 0;
+        }
+
+        async function postStickFrame(channels) {
+            if (!canStickControl.value) return;
+            await fetchJSON('/api/monitor/drc-command', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    sn: selectedDevice.value,
+                    method: 'stick_control',
+                    data: channels
+                })
+            });
+        }
+
+        function ensureStickLoop() {
+            if (stickLoopTimer) return;
+            postStickFrame({ ...currentStickChannels.value });
+            stickLoopTimer = setInterval(() => {
+                if (!canStickControl.value || !showFlightControlDialog.value) {
+                    stopStickControl();
+                    return;
+                }
+                if (hasActiveStickInput()) {
+                    postStickFrame({ ...currentStickChannels.value });
+                } else {
+                    clearInterval(stickLoopTimer);
+                    stickLoopTimer = null;
+                }
+            }, 200);
+        }
+
+        function pressStick(axis, dir) {
+            if (!canStickControl.value) return;
+            stickHeld[axis] = dir;
+            ensureStickLoop();
+        }
+
+        function releaseStick(axis, dir) {
+            if (stickHeld[axis] === dir) {
+                stickHeld[axis] = 0;
+                if (!hasActiveStickInput()) {
+                    sendStickNeutral();
+                }
+            }
+        }
+
+        async function sendStickNeutral() {
+            stickHeld.roll = 0;
+            stickHeld.pitch = 0;
+            stickHeld.throttle = 0;
+            stickHeld.yaw = 0;
+            stickKeysDown.clear();
+            if (stickLoopTimer) {
+                clearInterval(stickLoopTimer);
+                stickLoopTimer = null;
+            }
+            if (canStickControl.value) {
+                await postStickFrame({ roll: STICK_NEUTRAL, pitch: STICK_NEUTRAL, throttle: STICK_NEUTRAL, yaw: STICK_NEUTRAL });
+            }
+        }
+
+        function stopStickControl() {
+            const wasActive = hasActiveStickInput() || !!stickLoopTimer;
+            stickHeld.roll = 0;
+            stickHeld.pitch = 0;
+            stickHeld.throttle = 0;
+            stickHeld.yaw = 0;
+            stickKeysDown.clear();
+            if (stickLoopTimer) {
+                clearInterval(stickLoopTimer);
+                stickLoopTimer = null;
+            }
+            if (wasActive && canStickControl.value) {
+                postStickFrame({ roll: STICK_NEUTRAL, pitch: STICK_NEUTRAL, throttle: STICK_NEUTRAL, yaw: STICK_NEUTRAL });
+            }
+        }
+
+        async function sendDrcAction(method, label) {
+            if (!selectedDevice.value) return;
+            stopStickControl();
+            const res = await fetchJSON('/api/monitor/drc-command', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ sn: selectedDevice.value, method: method, data: {} })
+            });
+            if (res && res.success) {
+                ElementPlus.ElMessage.success('已下发 DRC 指令: ' + label);
+            } else {
+                ElementPlus.ElMessage.error((res && res.message) || ('下发 ' + label + ' 失败'));
+            }
+        }
+
+        const STICK_KEY_MAP = {
+            KeyW: ['pitch', 1], KeyS: ['pitch', -1],
+            KeyD: ['roll', 1], KeyA: ['roll', -1],
+            ArrowUp: ['throttle', 1], ArrowDown: ['throttle', -1],
+            ArrowRight: ['yaw', 1], ArrowLeft: ['yaw', -1],
+        };
+
+        function recomputeStickFromKeys() {
+            let roll = 0, pitch = 0, throttle = 0, yaw = 0;
+            for (const code of stickKeysDown) {
+                const mapping = STICK_KEY_MAP[code];
+                if (!mapping) continue;
+                if (mapping[0] === 'roll') roll += mapping[1];
+                if (mapping[0] === 'pitch') pitch += mapping[1];
+                if (mapping[0] === 'throttle') throttle += mapping[1];
+                if (mapping[0] === 'yaw') yaw += mapping[1];
+            }
+            stickHeld.roll = Math.max(-1, Math.min(1, roll));
+            stickHeld.pitch = Math.max(-1, Math.min(1, pitch));
+            stickHeld.throttle = Math.max(-1, Math.min(1, throttle));
+            stickHeld.yaw = Math.max(-1, Math.min(1, yaw));
+        }
+
+        function onStickKeyDown(e) {
+            if (!showFlightControlDialog.value || !stickKeyboardEnabled.value || !canStickControl.value) return;
+            const tag = (e.target && e.target.tagName) || '';
+            if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+            if (e.code === 'Space') {
+                e.preventDefault();
+                sendStickNeutral();
+                return;
+            }
+            if (!STICK_KEY_MAP[e.code]) return;
+            e.preventDefault();
+            if (!stickKeysDown.has(e.code)) {
+                stickKeysDown.add(e.code);
+                recomputeStickFromKeys();
+                ensureStickLoop();
+            }
+        }
+
+        function onStickKeyUp(e) {
+            if (!STICK_KEY_MAP[e.code] || !stickKeysDown.has(e.code)) return;
+            stickKeysDown.delete(e.code);
+            recomputeStickFromKeys();
+            if (!hasActiveStickInput()) {
+                sendStickNeutral();
+            }
+        }
+
         onMounted(() => {
             loadMonitorConfig();
             pollAll();
             pollTimer = setInterval(pollAll, 2000);
+            window.addEventListener('keydown', onStickKeyDown);
+            window.addEventListener('keyup', onStickKeyUp);
+            window.addEventListener('blur', stopStickControl);
         });
 
         onUnmounted(() => {
             if (pollTimer) clearInterval(pollTimer);
+            stopStickControl();
+            window.removeEventListener('keydown', onStickKeyDown);
+            window.removeEventListener('keyup', onStickKeyUp);
+            window.removeEventListener('blur', stopStickControl);
         });
 
         return {
@@ -2211,6 +2564,8 @@ createApp({
             showFlightControlDialog, showPayloadControlDialog, showDebugDialog,
             liveQuality, sendLiveQuality, sendGimbalReset, sendLensChange, availableLenses,
             canTakeoff, canReturnHome, canHover, canEnterDrc, canExitDrc, droneConnected,
+            canStickControl, stickScale, stickKeyboardEnabled, stickHeld, currentStickChannels,
+            fmtStickNum, pressStick, releaseStick, sendStickNeutral, stopStickControl, sendDrcAction,
             drcStateLabel, drcStateTag, canEnterDebug, canExitDebug, debugModeLabel, debugModeTag,
             currentDevice, deviceTypeName, droneTypeName,
             doMonitorConnect, doMonitorDisconnect, onDeviceSelect,

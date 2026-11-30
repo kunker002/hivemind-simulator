@@ -187,6 +187,10 @@ public class DeviceState {
     private volatile double attitudeYaw = 0.0;
     /** 水平速度 (m/s) */
     private volatile double horizontalSpeed = 0.0;
+    /** 水平北向速度分量 (m/s，用于 DRC osd_info_push speed_x) */
+    private volatile double speedX = 0.0;
+    /** 水平东向速度分量 (m/s，用于 DRC osd_info_push speed_y) */
+    private volatile double speedY = 0.0;
     /** 垂直速度 (m/s) */
     private volatile double verticalSpeed = 0.0;
     /** 电池电量 (%) */
@@ -201,6 +205,10 @@ public class DeviceState {
     private volatile int controlMode = 0;
     /** DRC 状态：0=空闲, 1=连接中, 2=已连接, 3=断开中 */
     private volatile int drcState = 0;
+    /** DRC 高频 OSD 推送频率（Hz，由 drc_mode_enter osd_frequency 指定，0 表示沿用默认 0.5Hz 周期） */
+    private volatile int drcOsdFrequency = 0;
+    /** DRC 高频避障推送频率（Hz，由 drc_mode_enter hsi_frequency 指定，0 表示沿用默认 0.5Hz 周期） */
+    private volatile int drcHsiFrequency = 0;
 
     // ==================== Pilot 模式遥控器状态 ====================
 

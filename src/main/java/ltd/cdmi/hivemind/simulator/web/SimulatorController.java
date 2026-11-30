@@ -32,6 +32,7 @@ import ltd.cdmi.hivemind.simulator.media.FfmpegWhipPusher;
 import ltd.cdmi.hivemind.simulator.media.FfmpegInstaller;
 import ltd.cdmi.hivemind.simulator.media.LocalFileUploadService;
 import ltd.cdmi.hivemind.simulator.media.MediaSampleInitializer;
+import ltd.cdmi.hivemind.simulator.handler.DrcCommandHandler;
 import ltd.cdmi.hivemind.simulator.handler.FlightCommandSimulator;
 import ltd.cdmi.hivemind.simulator.handler.AirSenseSimulator;
 import ltd.cdmi.hivemind.simulator.handler.FlightAreaSimulator;
@@ -51,6 +52,7 @@ import ltd.cdmi.hivemind.simulator.mqtt.DrcConnectionManager;
 import ltd.cdmi.hivemind.simulator.mqtt.MqttClientManager;
 import ltd.cdmi.hivemind.simulator.ws.MopClient;
 import io.swagger.v3.oas.annotations.tags.Tag;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.multipart.MultipartFile;
 import org.springframework.http.MediaType;
@@ -128,6 +130,7 @@ public class SimulatorController {
     private final PilotHttpSimulator pilotHttpSimulator;
     private final MopClient mopClient;
     private final DrcConnectionManager drcConnections;
+    private volatile DrcCommandHandler drcCommandHandler;
 
     /** 应用版本号：从 Jar MANIFEST 读取（Spring Boot Maven Plugin 自动写入 Implementation-Version），
      * IDE 开发模式下为 null，回退为 "dev"。 */
@@ -192,6 +195,11 @@ public class SimulatorController {
         this.appVersion = (implVer != null && !implVer.isBlank()) ? implVer : "dev";
     }
 
+    @Autowired(required = false)
+    public void setDrcCommandHandler(DrcCommandHandler drcCommandHandler) {
+        this.drcCommandHandler = drcCommandHandler;
+    }
+
     // ==================== 设备控制 ====================
 
     /**
@@ -232,6 +240,13 @@ public class SimulatorController {
         liveSimulator.stopAllStreams();
         // DRC 专用连接随关机联动断开，无僵尸连接（TC-DRC-074）
         drcConnections.disconnect("关机");
+        if (drcCommandHandler != null) {
+            drcCommandHandler.resetStickState();
+        }
+        state.setDrcState(0);
+        state.setControlMode(0);
+        state.setDrcOsdFrequency(0);
+        state.setDrcHsiFrequency(0);
         mqtt.disconnect();
         diagnosticRecorder.clear();
         mqtt.clearLogs();
@@ -409,11 +424,17 @@ public class SimulatorController {
         result.put("longitude", state.getDroneLongitude());
         result.put("height", state.getDroneHeight());
         result.put("elevation", state.getDroneElevation());
+        result.put("heading", state.getAttitudeYaw());
+        result.put("pitch", state.getAttitudePitch());
+        result.put("roll", state.getAttitudeRoll());
+        result.put("horizontal_speed", state.getHorizontalSpeed());
+        result.put("vertical_speed", state.getVerticalSpeed());
         result.put("mode_code", state.getDroneModeCode());
         result.put("in_dock", state.isDroneInDock());
         result.put("activated", state.isDroneActivated());
         result.put("rc_lost_action", state.getRcLostAction());
         result.put("drc_state", state.getDrcState());
+        result.put("control_mode", state.getControlMode());
         return result;
     }
 
@@ -1274,6 +1295,144 @@ public class SimulatorController {
             result.put("message", err);
         }
         return result;
+    }
+
+    // ==================== 本地模拟手动飞行（模拟器 Web 控制台直控） ====================
+
+    /**
+     * 模拟手动起飞：激活飞行器、出舱（Dock 模式自动开盖）并悬停到指定高度（默认 15m），切入手动飞行 mode_code=3。
+     */
+    @PostMapping("/flight/manual-takeoff")
+    public Map<String, Object> manualTakeoff(@RequestBody(required = false) Map<String, Object> body) {
+        double targetHeight = 15.0;
+        if (body != null && body.get("height") instanceof Number num) {
+            targetHeight = Math.max(2.0, Math.min(120.0, num.doubleValue()));
+        }
+        if (flightCommandSimulator != null) {
+            flightCommandSimulator.interruptForManualTakeover();
+        }
+        if (drcCommandHandler != null) {
+            drcCommandHandler.resetStickState();
+        }
+        boolean wasActivated = state.isDroneActivated();
+        state.setDroneActivated(true);
+        state.setDroneInDock(false);
+        if (runtimeConfig.getDeviceMode() != DeviceMode.PILOT) {
+            state.setCoverOpen(true);
+            state.setDroneChargeState(0);
+            if (!wasActivated && state.isOnline()) {
+                onlineService.publishDroneState();
+            }
+        }
+        // 若无人机坐标未初始化，先置于 Home 点
+        if (state.getDroneLatitude() == 0.0 && state.getDroneLongitude() == 0.0) {
+            state.setDroneLatitude(runtimeConfig.getLocationLatitude());
+            state.setDroneLongitude(runtimeConfig.getLocationLongitude());
+        }
+        double newHeight = Math.max(state.getDroneHeight(), targetHeight);
+        state.setDroneHeight(newHeight);
+        state.setDroneElevation(runtimeConfig.getLocationHeight() + newHeight);
+        state.setDroneModeCode(3); // 手动飞行
+        log.info("模拟手动起飞: mode={}, height={}m", runtimeConfig.getDeviceMode(), newHeight);
+        Map<String, Object> result = new LinkedHashMap<>();
+        result.put("success", true);
+        result.put("position", getDronePosition());
+        return result;
+    }
+
+    /**
+     * 模拟手动摇杆输入（复用 DRC stick_control 杆量积分引擎）。
+     * <p>请求体：{@code {"roll":1024,"pitch":1684,"throttle":1024,"yaw":1024}}，中值 1024，满杆 364/1684。</p>
+     */
+    @PostMapping("/flight/manual-stick")
+    public Map<String, Object> manualStick(@RequestBody Map<String, Object> body) {
+        Map<String, Object> result = new LinkedHashMap<>();
+        if (drcCommandHandler == null) {
+            result.put("success", false);
+            result.put("message", "DRC 控制器未就绪");
+            return result;
+        }
+        if (state.isDroneInDock()) {
+            result.put("success", false);
+            result.put("message", "飞行器当前在舱内，请先点击「手动起飞」");
+            return result;
+        }
+        int roll = parseStickChannel(body.get("roll"));
+        int pitch = parseStickChannel(body.get("pitch"));
+        int throttle = parseStickChannel(body.get("throttle"));
+        int yaw = parseStickChannel(body.get("yaw"));
+        drcCommandHandler.applyManualStick(roll, pitch, throttle, yaw);
+        result.put("success", true);
+        result.put("position", getDronePosition());
+        return result;
+    }
+
+    /**
+     * 模拟手动原地降落：启动平滑垂直下降（3m/s）至 height=0，落地后切回待机（mode_code=0）。
+     */
+    @PostMapping("/flight/manual-land")
+    public Map<String, Object> manualLand() {
+        Map<String, Object> result = new LinkedHashMap<>();
+        if (state.isDroneInDock()) {
+            result.put("success", false);
+            result.put("message", "飞行器已在舱内");
+            return result;
+        }
+        if (drcCommandHandler != null) {
+            drcCommandHandler.startLanding(10); // 10=自动降落
+        } else {
+            state.setDroneHeight(0.0);
+            state.setDroneElevation(runtimeConfig.getLocationHeight());
+            state.setDroneModeCode(0);
+        }
+        log.info("模拟手动降落：开始垂直下降");
+        result.put("success", true);
+        result.put("position", getDronePosition());
+        return result;
+    }
+
+    /**
+     * 一键归位/归舱：停止飞行并回到 Home 点（Dock 模式归舱关盖充电；Pilot 模式原地返 Home 点待机）。
+     */
+    @PostMapping("/flight/manual-return-dock")
+    public Map<String, Object> manualReturnDock() {
+        if (flightCommandSimulator != null) {
+            flightCommandSimulator.interruptForManualTakeover();
+        }
+        if (drcCommandHandler != null) {
+            drcCommandHandler.resetStickState();
+        }
+        state.setDroneLatitude(runtimeConfig.getLocationLatitude());
+        state.setDroneLongitude(runtimeConfig.getLocationLongitude());
+        state.setDroneHeight(0.0);
+        state.setDroneElevation(runtimeConfig.getLocationHeight());
+        state.setDroneModeCode(0); // 待机
+        if (runtimeConfig.getDeviceMode() == DeviceMode.PILOT) {
+            state.setDroneInDock(false);
+        } else {
+            state.setDroneInDock(true);
+            state.setCoverOpen(false);
+            state.setPutterExpanded(false);
+            state.setDroneChargeState(1);
+            state.setDockModeCode(0);
+        }
+        log.info("模拟手动归位完成: mode={}", runtimeConfig.getDeviceMode());
+        Map<String, Object> result = new LinkedHashMap<>();
+        result.put("success", true);
+        result.put("position", getDronePosition());
+        return result;
+    }
+
+    private int parseStickChannel(Object raw) {
+        if (raw instanceof Number n) {
+            return n.intValue();
+        }
+        if (raw != null) {
+            try {
+                return Integer.parseInt(String.valueOf(raw).trim());
+            } catch (NumberFormatException ignored) {}
+        }
+        return 1024;
     }
 
     /** 设置 rc_lost_action 值（0=悬停, 1=降落, 2=返航） */

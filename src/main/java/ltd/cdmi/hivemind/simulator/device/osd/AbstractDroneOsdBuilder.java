@@ -63,7 +63,7 @@ public abstract class AbstractDroneOsdBuilder implements DroneOsdBuilder {
         }
         data.put(OsdField.GEAR.fieldName(), 1);                                   // 档位：1=P档（M4D/M3D/M30/M400 共用）
         data.put(OsdField.HEIGHT_LIMIT.fieldName(), 120);                         // 飞行器限高（米）
-        data.put(OsdField.HOME_DISTANCE.fieldName(), 0.0);                        // 距 Home 点距离
+        data.put(OsdField.HOME_DISTANCE.fieldName(), computeHomeDistance(ctx));   // 距 Home 点距离（米）
         // distance_limit_status + rth_altitude（M30/M3D/M4D 共有，pushMode=0, rw；M400 Pilot 属性列表未列）
         if (includeDistanceLimitFields()) {
             data.put(OsdField.DISTANCE_LIMIT_STATUS.fieldName(), buildDistanceLimitStatus());
@@ -105,6 +105,27 @@ public abstract class AbstractDroneOsdBuilder implements DroneOsdBuilder {
      * <p>M400 Pilot 模式 firmware_version pushMode=0（OSD），其他机型 pushMode=1（state topic）。</p>
      */
     protected boolean includeFirmwareVersionInOsd() { return false; }
+
+    /**
+     * 计算飞行器当前位置到 Home 点（机场/遥控器）的水平距离（米）。
+     * <p>未初始化坐标（0,0）或在舱时返回 0.0。</p>
+     */
+    protected double computeHomeDistance(OsdContext ctx) {
+        DeviceState state = ctx.getState();
+        if (state.isDroneInDock() || ctx.getRuntimeConfig() == null) {
+            return 0.0;
+        }
+        double droneLat = state.getDroneLatitude();
+        double droneLng = state.getDroneLongitude();
+        if (droneLat == 0.0 && droneLng == 0.0) {
+            return 0.0;
+        }
+        double homeLat = ctx.getRuntimeConfig().getLocationLatitude();
+        double homeLng = ctx.getRuntimeConfig().getLocationLongitude();
+        double dNorth = (droneLat - homeLat) * 111320.0;
+        double dEast = (droneLng - homeLng) * 111320.0 * Math.cos(Math.toRadians(homeLat));
+        return Math.round(Math.hypot(dNorth, dEast) * 10.0) / 10.0;
+    }
 
     // ==================== 共用子结构构造 ====================
 

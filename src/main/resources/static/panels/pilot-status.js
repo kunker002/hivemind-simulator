@@ -88,11 +88,15 @@ function registerPilotStatusPanel(app) {
 
                 <!-- 无人机实时位置 -->
                 <div style="margin-top: 12px; padding-top: 10px; border-top: 1px dashed #e4e7ed;">
-                    <div style="font-size: 13px; color: #303133; margin-bottom: 6px;">无人机位置</div>
+                    <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px;">
+                        <span style="font-size: 13px; color: #303133;">无人机位置</span>
+                        <el-button size="small" type="primary" plain @click="showManualFlightDialog = true">手动飞行</el-button>
+                    </div>
                     <el-descriptions :column="1" border size="small">
                         <el-descriptions-item label="纬度">{{ dronePosition.activated ? dronePosition.latitude.toFixed(6) : '-' }}</el-descriptions-item>
                         <el-descriptions-item label="经度">{{ dronePosition.activated ? dronePosition.longitude.toFixed(6) : '-' }}</el-descriptions-item>
                         <el-descriptions-item label="高度(m)">{{ dronePosition.activated ? dronePosition.height.toFixed(1) : '-' }}</el-descriptions-item>
+                        <el-descriptions-item label="航向 / 速度">{{ dronePosition.activated ? (Math.round(dronePosition.heading) + '° / 水平 ' + dronePosition.horizontal_speed.toFixed(1) + ' 垂直 ' + dronePosition.vertical_speed.toFixed(1) + ' m/s') : '-' }}</el-descriptions-item>
                         <el-descriptions-item label="状态">{{ droneStatusLabel }}</el-descriptions-item>
                         <el-descriptions-item label="DRC">
                             <el-tag :type="dronePosition.drc_state === 2 ? 'success' : 'info'" size="small" effect="plain">{{ drcStatusLabel }}</el-tag>

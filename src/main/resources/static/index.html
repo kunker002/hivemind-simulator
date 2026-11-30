@@ -461,6 +461,76 @@
             padding-left: 9px;
         }
 
+        /* 模拟手动飞行摇杆面板样式 */
+        .stick-telemetry {
+            display: grid;
+            grid-template-columns: repeat(4, 1fr);
+            gap: 6px;
+            background: #f8fafc;
+            border: 1px solid #e2e8f0;
+            border-radius: 6px;
+            padding: 8px;
+            margin-bottom: 10px;
+            text-align: center;
+        }
+        .stick-telemetry-item { display: flex; flex-direction: column; gap: 2px; }
+        .stick-telemetry-label { font-size: 11px; color: #64748b; }
+        .stick-telemetry-val { font-size: 13px; font-weight: 600; color: #0f172a; font-family: monospace; }
+        .stick-pads {
+            display: grid;
+            grid-template-columns: 1fr 1fr;
+            gap: 12px;
+            margin-top: 8px;
+        }
+        .stick-pad {
+            background: #f8fafc;
+            border: 1px solid #e2e8f0;
+            border-radius: 8px;
+            padding: 10px;
+            text-align: center;
+        }
+        .stick-pad-title { font-size: 12px; font-weight: 600; color: #475569; margin-bottom: 8px; }
+        .stick-dpad {
+            display: grid;
+            grid-template-columns: repeat(3, 1fr);
+            gap: 6px;
+            max-width: 170px;
+            margin: 0 auto;
+        }
+        .stick-btn {
+            height: 40px;
+            border: 1px solid #cbd5e1;
+            border-radius: 6px;
+            background: #fff;
+            color: #1e293b;
+            font-size: 12px;
+            font-weight: 600;
+            cursor: pointer;
+            user-select: none;
+            touch-action: none;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            line-height: 1.1;
+            transition: all 0.1s;
+        }
+        .stick-btn:hover:not(:disabled) { border-color: #0ea5e9; color: #0284c7; background: #f0f9ff; }
+        .stick-btn.active { background: #0ea5e9; border-color: #0284c7; color: #fff; }
+        .stick-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+        .stick-btn small { font-size: 10px; font-weight: 400; opacity: 0.75; }
+        .stick-channels {
+            display: flex;
+            justify-content: space-between;
+            margin-top: 8px;
+            font-size: 11px;
+            color: #64748b;
+            font-family: monospace;
+            background: #f1f5f9;
+            padding: 4px 8px;
+            border-radius: 4px;
+        }
+
         /* v-cloak：Vue 挂载前隐藏模板，避免未样式化内容闪烁 */
         [v-cloak]{display:none}
         /* 加载占位：CSS/JS 加载期间显示，不依赖外部资源 */
@@ -925,6 +995,116 @@
         </template>
     </el-dialog>
 
+    <!-- 模拟手动飞行弹窗（Dock / Pilot 通用，直控本地杆量积分并实时同步 OSD/地图轨迹） -->
+    <el-dialog v-model="showManualFlightDialog" title="模拟手动飞行" width="540px" @close="stopManualStick">
+        <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px; gap: 8px; flex-wrap: wrap;">
+            <div style="display: flex; align-items: center; gap: 6px;">
+                <el-tag :type="dronePosition.in_dock ? 'info' : 'success'" size="small">{{ droneStatusLabel }}</el-tag>
+                <span style="font-size: 12px; color: #64748b; font-family: monospace;">
+                    {{ dronePosition.activated ? (dronePosition.latitude.toFixed(6) + ', ' + dronePosition.longitude.toFixed(6)) : '-' }}
+                </span>
+            </div>
+            <div style="display: flex; align-items: center; gap: 6px;">
+                <el-button size="small" type="success" @click="doManualTakeoff">手动起飞</el-button>
+                <el-button size="small" type="warning" :disabled="dronePosition.in_dock" @click="doManualLand">原地降落</el-button>
+                <el-button size="small" @click="doManualReturnDock">{{ connConfig.device_mode === 'PILOT' ? '返 Home 点' : '一键归舱' }}</el-button>
+            </div>
+        </div>
+        <div class="stick-telemetry">
+            <div class="stick-telemetry-item">
+                <span class="stick-telemetry-label">相对高度</span>
+                <span class="stick-telemetry-val">{{ dronePosition.activated ? dronePosition.height.toFixed(1) : '-' }} m</span>
+            </div>
+            <div class="stick-telemetry-item">
+                <span class="stick-telemetry-label">航向角</span>
+                <span class="stick-telemetry-val">{{ dronePosition.activated ? Math.round(dronePosition.heading) : '-' }}°</span>
+            </div>
+            <div class="stick-telemetry-item">
+                <span class="stick-telemetry-label">水平速度</span>
+                <span class="stick-telemetry-val">{{ dronePosition.activated ? dronePosition.horizontal_speed.toFixed(1) : '-' }} m/s</span>
+            </div>
+            <div class="stick-telemetry-item">
+                <span class="stick-telemetry-label">垂直速度</span>
+                <span class="stick-telemetry-val">{{ dronePosition.activated ? dronePosition.vertical_speed.toFixed(1) : '-' }} m/s</span>
+            </div>
+        </div>
+        <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px;">
+            <el-radio-group v-model="manualStickScale" size="small">
+                <el-radio-button :value="0.3">低速 (30%)</el-radio-button>
+                <el-radio-button :value="0.6">中速 (60%)</el-radio-button>
+                <el-radio-button :value="1.0">全速 (100%)</el-radio-button>
+            </el-radio-group>
+            <el-switch v-model="manualStickKeyboardEnabled" active-text="键盘控飞" size="small"></el-switch>
+        </div>
+        <div v-if="dronePosition.in_dock" style="font-size: 12px; color: #e6a23c; margin-bottom: 8px;">
+            飞行器当前在舱内，请先点击「手动起飞」出舱悬停后再操作摇杆。
+        </div>
+        <div class="stick-pads">
+            <div class="stick-pad">
+                <div class="stick-pad-title">水平移动（Pitch / Roll）</div>
+                <div class="stick-dpad">
+                    <div></div>
+                    <button type="button" class="stick-btn" :class="{ active: manualStickHeld.pitch > 0 }" :disabled="dronePosition.in_dock"
+                            @pointerdown.prevent="pressManualStick('pitch', 1)" @pointerup="releaseManualStick('pitch', 1)" @pointerleave="releaseManualStick('pitch', 1)" @pointercancel="releaseManualStick('pitch', 1)">
+                        前进<small>W</small>
+                    </button>
+                    <div></div>
+                    <button type="button" class="stick-btn" :class="{ active: manualStickHeld.roll < 0 }" :disabled="dronePosition.in_dock"
+                            @pointerdown.prevent="pressManualStick('roll', -1)" @pointerup="releaseManualStick('roll', -1)" @pointerleave="releaseManualStick('roll', -1)" @pointercancel="releaseManualStick('roll', -1)">
+                        左移<small>A</small>
+                    </button>
+                    <button type="button" class="stick-btn" :disabled="dronePosition.in_dock" @click="sendManualStickNeutral">
+                        悬停<small>Space</small>
+                    </button>
+                    <button type="button" class="stick-btn" :class="{ active: manualStickHeld.roll > 0 }" :disabled="dronePosition.in_dock"
+                            @pointerdown.prevent="pressManualStick('roll', 1)" @pointerup="releaseManualStick('roll', 1)" @pointerleave="releaseManualStick('roll', 1)" @pointercancel="releaseManualStick('roll', 1)">
+                        右移<small>D</small>
+                    </button>
+                    <div></div>
+                    <button type="button" class="stick-btn" :class="{ active: manualStickHeld.pitch < 0 }" :disabled="dronePosition.in_dock"
+                            @pointerdown.prevent="pressManualStick('pitch', -1)" @pointerup="releaseManualStick('pitch', -1)" @pointerleave="releaseManualStick('pitch', -1)" @pointercancel="releaseManualStick('pitch', -1)">
+                        后退<small>S</small>
+                    </button>
+                    <div></div>
+                </div>
+            </div>
+            <div class="stick-pad">
+                <div class="stick-pad-title">升降与偏航（Throttle / Yaw）</div>
+                <div class="stick-dpad">
+                    <div></div>
+                    <button type="button" class="stick-btn" :class="{ active: manualStickHeld.throttle > 0 }" :disabled="dronePosition.in_dock"
+                            @pointerdown.prevent="pressManualStick('throttle', 1)" @pointerup="releaseManualStick('throttle', 1)" @pointerleave="releaseManualStick('throttle', 1)" @pointercancel="releaseManualStick('throttle', 1)">
+                        上升<small>↑</small>
+                    </button>
+                    <div></div>
+                    <button type="button" class="stick-btn" :class="{ active: manualStickHeld.yaw < 0 }" :disabled="dronePosition.in_dock"
+                            @pointerdown.prevent="pressManualStick('yaw', -1)" @pointerup="releaseManualStick('yaw', -1)" @pointerleave="releaseManualStick('yaw', -1)" @pointercancel="releaseManualStick('yaw', -1)">
+                        左转<small>←</small>
+                    </button>
+                    <button type="button" class="stick-btn" :disabled="dronePosition.in_dock" @click="sendManualStickNeutral">
+                        回中<small>0</small>
+                    </button>
+                    <button type="button" class="stick-btn" :class="{ active: manualStickHeld.yaw > 0 }" :disabled="dronePosition.in_dock"
+                            @pointerdown.prevent="pressManualStick('yaw', 1)" @pointerup="releaseManualStick('yaw', 1)" @pointerleave="releaseManualStick('yaw', 1)" @pointercancel="releaseManualStick('yaw', 1)">
+                        右转<small>→</small>
+                    </button>
+                    <div></div>
+                    <button type="button" class="stick-btn" :class="{ active: manualStickHeld.throttle < 0 }" :disabled="dronePosition.in_dock"
+                            @pointerdown.prevent="pressManualStick('throttle', -1)" @pointerup="releaseManualStick('throttle', -1)" @pointerleave="releaseManualStick('throttle', -1)" @pointercancel="releaseManualStick('throttle', -1)">
+                        下降<small>↓</small>
+                    </button>
+                    <div></div>
+                </div>
+            </div>
+        </div>
+        <div class="stick-channels">
+            <span>Roll: {{ currentManualStickChannels.roll }}</span>
+            <span>Pitch: {{ currentManualStickChannels.pitch }}</span>
+            <span>Throttle: {{ currentManualStickChannels.throttle }}</span>
+            <span>Yaw: {{ currentManualStickChannels.yaw }}</span>
+        </div>
+    </el-dialog>
+
     <!-- MQTT 消息详情抽屉（右侧弹出，格式化显示 JSON） -->
     <el-drawer v-model="showMsgDrawer" class="msg-detail-drawer" title="MQTT 消息详情" direction="rtl" size="560px" :destroy-on-close="true">
         <template #header>
@@ -993,7 +1173,12 @@ const app = createApp({
         // 机场位置（用户手动输入经纬度+高度，持久化到后端配置文件）
         const locationEdit = reactive({ latitude: 30.670815, longitude: 104.071523, height: 500.0 });
         // 无人机实时位置（飞行时由后端按步骤更新，前端轮询展示）
-        const dronePosition = reactive({ latitude: 0, longitude: 0, height: 0, elevation: 0, mode_code: 0, in_dock: true, activated: false, rc_lost_action: 2, drc_state: 0 });
+        const dronePosition = reactive({
+            latitude: 0, longitude: 0, height: 0, elevation: 0,
+            heading: 0, pitch: 0, roll: 0, horizontal_speed: 0, vertical_speed: 0,
+            mode_code: 0, in_dock: true, activated: false, rc_lost_action: 2, drc_state: 0, control_mode: 0
+        });
+        const showManualFlightDialog = ref(false); // 模拟手动飞行弹窗
         // 高德地图：Key 存 localStorage，有效时显示地图，无效时回退手动输入
         const amapKey = ref(localStorage.getItem('amapKey') || '');
         const amapSecurityCode = ref(localStorage.getItem('amapSecurityCode') || '');
@@ -2309,27 +2494,38 @@ const app = createApp({
             }
         }
 
+        function applyDronePositionData(data) {
+            if (!data) return;
+            dronePosition.latitude = data.latitude ?? 0;
+            dronePosition.longitude = data.longitude ?? 0;
+            dronePosition.height = data.height ?? 0;
+            dronePosition.elevation = data.elevation ?? 0;
+            dronePosition.heading = data.heading ?? 0;
+            dronePosition.pitch = data.pitch ?? 0;
+            dronePosition.roll = data.roll ?? 0;
+            dronePosition.horizontal_speed = data.horizontal_speed ?? 0;
+            dronePosition.vertical_speed = data.vertical_speed ?? 0;
+            dronePosition.mode_code = data.mode_code ?? 0;
+            dronePosition.in_dock = data.in_dock ?? true;
+            dronePosition.activated = data.activated ?? false;
+            dronePosition.rc_lost_action = data.rc_lost_action ?? 2;
+            dronePosition.drc_state = data.drc_state ?? 0;
+            dronePosition.control_mode = data.control_mode ?? 0;
+            updateDroneMarker();
+        }
+
         // 无人机实时位置（轮询展示）
         async function refreshDronePosition() {
             const data = await fetchJSON('/api/drone/position');
             if (data) {
-                dronePosition.latitude = data.latitude;
-                dronePosition.longitude = data.longitude;
-                dronePosition.height = data.height;
-                dronePosition.elevation = data.elevation;
-                dronePosition.mode_code = data.mode_code;
-                dronePosition.in_dock = data.in_dock;
-                dronePosition.activated = data.activated;
-                dronePosition.rc_lost_action = data.rc_lost_action;
-                dronePosition.drc_state = data.drc_state ?? 0;
-                updateDroneMarker();
+                applyDronePositionData(data);
             }
         }
         // 无人机状态标签：在舱未激活=休眠，不在舱未激活=未知，激活后按 mode_code 映射
         const droneStatusLabel = computed(() => {
             if (!dronePosition.activated) return dronePosition.in_dock ? '休眠' : '未知';
-            const labels = { 0: '待机', 1: '起飞准备', 2: '起飞准备完毕', 4: '自动起飞',
-                              5: '航线飞行', 9: '自动返航', 10: '自动降落', 13: '返航降落' };
+            const labels = { 0: '待机', 1: '起飞准备', 2: '起飞准备完毕', 3: '手动飞行', 4: '自动起飞',
+                              5: '航线飞行', 9: '自动返航', 10: '自动降落', 11: '强制降落', 12: '降落中', 13: '返航降落' };
             return labels[dronePosition.mode_code] || '未知';
         });
         // DRC 链路状态标签（与调试器页面 drcStateMap 一致：0=空闲 1=连接中 2=已连接 3=断开中）
@@ -2356,6 +2552,200 @@ const app = createApp({
             const res = await fetchJSON('/api/flight/trigger-rc-lost', { method: 'POST' });
             if (res && res.success === false) {
                 ElMessage.error(res.message || '触发失联失败');
+            }
+        }
+
+        // ===== 模拟器本地手动飞行（复用后端 stick_control 杆量积分） =====
+        const MANUAL_STICK_NEUTRAL = 1024;
+        const MANUAL_STICK_MAX_OFFSET = 660;
+        const manualStickScale = ref(0.6);
+        const manualStickKeyboardEnabled = ref(true);
+        const manualStickHeld = reactive({ roll: 0, pitch: 0, throttle: 0, yaw: 0 });
+        const manualStickKeysDown = new Set();
+        let manualStickTimer = null;
+
+        const currentManualStickChannels = computed(() => {
+            const offset = Math.round(MANUAL_STICK_MAX_OFFSET * manualStickScale.value);
+            return {
+                roll: MANUAL_STICK_NEUTRAL + manualStickHeld.roll * offset,
+                pitch: MANUAL_STICK_NEUTRAL + manualStickHeld.pitch * offset,
+                throttle: MANUAL_STICK_NEUTRAL + manualStickHeld.throttle * offset,
+                yaw: MANUAL_STICK_NEUTRAL + manualStickHeld.yaw * offset,
+            };
+        });
+
+        function hasManualStickInput() {
+            return manualStickHeld.roll !== 0 || manualStickHeld.pitch !== 0
+                || manualStickHeld.throttle !== 0 || manualStickHeld.yaw !== 0;
+        }
+
+        async function postManualStickFrame(channels) {
+            if (dronePosition.in_dock) return;
+            const res = await fetchJSON('/api/flight/manual-stick', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(channels)
+            });
+            if (res && res.success && res.position) {
+                applyDronePositionData(res.position);
+            }
+        }
+
+        function ensureManualStickLoop() {
+            if (manualStickTimer) return;
+            postManualStickFrame({ ...currentManualStickChannels.value });
+            manualStickTimer = setInterval(() => {
+                if (!showManualFlightDialog.value || dronePosition.in_dock) {
+                    stopManualStick();
+                    return;
+                }
+                if (hasManualStickInput()) {
+                    postManualStickFrame({ ...currentManualStickChannels.value });
+                } else {
+                    clearInterval(manualStickTimer);
+                    manualStickTimer = null;
+                }
+            }, 200);
+        }
+
+        function pressManualStick(axis, dir) {
+            if (dronePosition.in_dock) return;
+            manualStickHeld[axis] = dir;
+            ensureManualStickLoop();
+        }
+
+        function releaseManualStick(axis, dir) {
+            if (manualStickHeld[axis] === dir) {
+                manualStickHeld[axis] = 0;
+                if (!hasManualStickInput()) {
+                    sendManualStickNeutral();
+                }
+            }
+        }
+
+        async function sendManualStickNeutral() {
+            manualStickHeld.roll = 0;
+            manualStickHeld.pitch = 0;
+            manualStickHeld.throttle = 0;
+            manualStickHeld.yaw = 0;
+            manualStickKeysDown.clear();
+            if (manualStickTimer) {
+                clearInterval(manualStickTimer);
+                manualStickTimer = null;
+            }
+            if (!dronePosition.in_dock) {
+                await postManualStickFrame({
+                    roll: MANUAL_STICK_NEUTRAL, pitch: MANUAL_STICK_NEUTRAL,
+                    throttle: MANUAL_STICK_NEUTRAL, yaw: MANUAL_STICK_NEUTRAL
+                });
+            }
+        }
+
+        function stopManualStick() {
+            const wasActive = hasManualStickInput() || !!manualStickTimer;
+            manualStickHeld.roll = 0;
+            manualStickHeld.pitch = 0;
+            manualStickHeld.throttle = 0;
+            manualStickHeld.yaw = 0;
+            manualStickKeysDown.clear();
+            if (manualStickTimer) {
+                clearInterval(manualStickTimer);
+                manualStickTimer = null;
+            }
+            if (wasActive && !dronePosition.in_dock) {
+                postManualStickFrame({
+                    roll: MANUAL_STICK_NEUTRAL, pitch: MANUAL_STICK_NEUTRAL,
+                    throttle: MANUAL_STICK_NEUTRAL, yaw: MANUAL_STICK_NEUTRAL
+                });
+            }
+        }
+
+        async function doManualTakeoff() {
+            stopManualStick();
+            const res = await fetchJSON('/api/flight/manual-takeoff', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ height: 15 })
+            });
+            if (res && res.success) {
+                if (res.position) applyDronePositionData(res.position);
+                await refreshState();
+                ElementPlus.ElMessage.success('已手动起飞悬停，可使用摇杆或键盘控飞');
+            } else {
+                ElementPlus.ElMessage.error(res?.message || '手动起飞失败');
+            }
+        }
+
+        async function doManualLand() {
+            stopManualStick();
+            const res = await fetchJSON('/api/flight/manual-land', { method: 'POST' });
+            if (res && res.success) {
+                if (res.position) applyDronePositionData(res.position);
+                ElementPlus.ElMessage.success('已开始平滑降落');
+            } else {
+                ElementPlus.ElMessage.error(res?.message || '降落失败');
+            }
+        }
+
+        async function doManualReturnDock() {
+            stopManualStick();
+            const res = await fetchJSON('/api/flight/manual-return-dock', { method: 'POST' });
+            if (res && res.success) {
+                if (res.position) applyDronePositionData(res.position);
+                await refreshState();
+                ElementPlus.ElMessage.success(connConfig.device_mode === 'PILOT' ? '已返回 Home 点' : '已一键归舱');
+            } else {
+                ElementPlus.ElMessage.error(res?.message || '归位失败');
+            }
+        }
+
+        const MANUAL_STICK_KEY_MAP = {
+            KeyW: ['pitch', 1], KeyS: ['pitch', -1],
+            KeyD: ['roll', 1], KeyA: ['roll', -1],
+            ArrowUp: ['throttle', 1], ArrowDown: ['throttle', -1],
+            ArrowRight: ['yaw', 1], ArrowLeft: ['yaw', -1],
+        };
+
+        function recomputeManualStickFromKeys() {
+            let roll = 0, pitch = 0, throttle = 0, yaw = 0;
+            for (const code of manualStickKeysDown) {
+                const mapping = MANUAL_STICK_KEY_MAP[code];
+                if (!mapping) continue;
+                if (mapping[0] === 'roll') roll += mapping[1];
+                if (mapping[0] === 'pitch') pitch += mapping[1];
+                if (mapping[0] === 'throttle') throttle += mapping[1];
+                if (mapping[0] === 'yaw') yaw += mapping[1];
+            }
+            manualStickHeld.roll = Math.max(-1, Math.min(1, roll));
+            manualStickHeld.pitch = Math.max(-1, Math.min(1, pitch));
+            manualStickHeld.throttle = Math.max(-1, Math.min(1, throttle));
+            manualStickHeld.yaw = Math.max(-1, Math.min(1, yaw));
+        }
+
+        function onManualStickKeyDown(e) {
+            if (!showManualFlightDialog.value || !manualStickKeyboardEnabled.value || dronePosition.in_dock) return;
+            const tag = (e.target && e.target.tagName) || '';
+            if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+            if (e.code === 'Space') {
+                e.preventDefault();
+                sendManualStickNeutral();
+                return;
+            }
+            if (!MANUAL_STICK_KEY_MAP[e.code]) return;
+            e.preventDefault();
+            if (!manualStickKeysDown.has(e.code)) {
+                manualStickKeysDown.add(e.code);
+                recomputeManualStickFromKeys();
+                ensureManualStickLoop();
+            }
+        }
+
+        function onManualStickKeyUp(e) {
+            if (!MANUAL_STICK_KEY_MAP[e.code] || !manualStickKeysDown.has(e.code)) return;
+            manualStickKeysDown.delete(e.code);
+            recomputeManualStickFromKeys();
+            if (!hasManualStickInput()) {
+                sendManualStickNeutral();
             }
         }
 
@@ -2455,6 +2845,9 @@ const app = createApp({
             loadLocation();
             pollAll();
             pollTimer = setInterval(pollAll, 2000);
+            window.addEventListener('keydown', onManualStickKeyDown);
+            window.addEventListener('keyup', onManualStickKeyUp);
+            window.addEventListener('blur', stopManualStick);
             // 高德地图：localStorage 有 Key 则自动加载
             const savedKey = localStorage.getItem('amapKey');
             const savedCode = localStorage.getItem('amapSecurityCode') || '';
@@ -2467,6 +2860,10 @@ const app = createApp({
 
         onUnmounted(() => {
             if (pollTimer) clearInterval(pollTimer);
+            stopManualStick();
+            window.removeEventListener('keydown', onManualStickKeyDown);
+            window.removeEventListener('keyup', onManualStickKeyUp);
+            window.removeEventListener('blur', stopManualStick);
             // 防御：组件卸载时清理 FFmpeg 安装相关的资源，避免定时器和 EventSource 泄漏
             if (installTimer) {
                 clearInterval(installTimer);
@@ -2490,7 +2887,7 @@ const app = createApp({
             showMsgDrawer, currentMessage, formattedPayload, payloadTruncated,
             // 弹窗开关
             showRegisterDialog, showDeviceInfoDialog, showDiagnosticDialog, showCoverageDialog,
-            showLiveConfigDialog, showAmapConfigDialog,
+            showLiveConfigDialog, showAmapConfigDialog, showManualFlightDialog,
             // 直播配置
             liveConfigEdit, mediaDirValue, liveConfigSaveResult, installingFfmpeg, installProgress, installElapsed,
             // 诊断/覆盖率
@@ -2540,6 +2937,9 @@ const app = createApp({
                  videoUploading, videoUploadPercent, videoFileInput, triggerVideoUpload, onVideoFileSelected,
                  mediaUploading, mediaUploadPercent, mediaFileInput, mediaFiles, triggerMediaUpload, onMediaFileSelected,
                  locationEdit, dronePosition, droneStatusLabel, drcStatusLabel, canTriggerRcLost, triggerRcLost, saveRcLostAction, saveLocation,
+                 showManualFlightDialog, manualStickScale, manualStickKeyboardEnabled, manualStickHeld, currentManualStickChannels,
+                 pressManualStick, releaseManualStick, sendManualStickNeutral, stopManualStick,
+                 doManualTakeoff, doManualLand, doManualReturnDock,
                  amapKey, amapSecurityCode, mapMode, amapKeyApplied,
                  showAmapConfigDialog, saveAmapKey, clearAmapKey, onMapModeChange,
                  selectingAirport, startSelectAirport, cancelSelectAirport,

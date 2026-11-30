@@ -18,6 +18,7 @@ package ltd.cdmi.hivemind.simulator.handler;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import jakarta.annotation.PostConstruct;
+import jakarta.annotation.PreDestroy;
 import ltd.cdmi.dji.cloudapi.sdk.codec.MessageCodec;
 import ltd.cdmi.dji.cloudapi.sdk.command.drc.camera.DrcCameraDenoiseLevelSetRequest;
 import ltd.cdmi.dji.cloudapi.sdk.command.drc.camera.DrcCameraNightModeSetRequest;
@@ -46,6 +47,7 @@ import ltd.cdmi.hivemind.simulator.mqtt.MqttClientManager;
 import ltd.cdmi.hivemind.simulator.mqtt.DockTopicSchema;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 
 import java.util.ArrayList;
@@ -54,6 +56,9 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
 
@@ -78,6 +83,8 @@ public class DrcCommandHandler {
     private static final int DRONE_MODE_LANDING = 12;
     /** 无人机 mode_code：待机（DJI 飞行器 mode_code=0） */
     private static final int DRONE_MODE_STANDBY = 0;
+    /** 无人机 mode_code：手动飞行（DJI 飞行器 mode_code=3） */
+    private static final int DRONE_MODE_MANUAL = 3;
 
     /** 拍照完成模拟延迟（秒）：drc_camera_photo_take 后推送 photo_info_push ok 的等待时间 */
     private static final long PHOTO_COMPLETE_DELAY_SECONDS = 2;
@@ -101,6 +108,11 @@ public class DrcCommandHandler {
     private static final double STICK_MAX_TILT_DEG = 15.0;
     /** 纬度每度对应米数（地球平均半径换算） */
     private static final double METERS_PER_DEGREE_LATITUDE = 111320.0;
+    /** 杆量停流超时回平时间（毫秒）：超过该时间未收到 stick_control 则自动回平姿态与速度 */
+    private static final long STICK_IDLE_TIMEOUT_MILLIS = 600;
+    /** 降落模拟垂直速度（米/秒）与步进周期（毫秒） */
+    private static final double LANDING_DESCENT_SPEED_MPS = 3.0;
+    private static final long LANDING_STEP_MILLIS = 500;
 
     private final SimulatorProperties props;
     private final MqttClientManager mqtt;
@@ -112,6 +124,10 @@ public class DrcCommandHandler {
     private final DockTopicSchema dockTopicSchema;
     private final AiSimulator aiSimulator;
     private final DrcConnectionManager drcConnections;
+    private final ScheduledExecutorService drcScheduler;
+
+    /** 可选注入的指令飞行模拟器：手动接管/急停/强降时中断正在进行的 flyto/一键起飞插值 */
+    private volatile FlightCommandSimulator flightCommandSimulator;
 
     /** 按 method 注册的 DRC 指令处理器 */
     private final Map<String, Function<JsonNode, Map<String, Object>>> handlers = new ConcurrentHashMap<>();
@@ -120,6 +136,12 @@ public class DrcCommandHandler {
     private volatile long lastStickNanos;
     /** M-2 诊断日志只记录一次（杆量符号约定），避免 5-10Hz 高频刷日志 */
     private volatile boolean stickDirectionLogged;
+    /** 杆量停流回平定时任务 */
+    private volatile ScheduledFuture<?> stickIdleFuture;
+    /** 降落插值定时任务（drc_force_landing / drc_emergency_landing / 本地手动降落） */
+    private volatile ScheduledFuture<?> landingFuture;
+    /** 是否正处于降落模拟过程中 */
+    private volatile boolean landingActive;
 
     public DrcCommandHandler(SimulatorProperties props, MqttClientManager mqtt,
                              ObjectMapper objectMapper, DeviceState state,
@@ -139,6 +161,21 @@ public class DrcCommandHandler {
         this.dockTopicSchema = dockTopicSchema;
         this.aiSimulator = aiSimulator;
         this.drcConnections = drcConnections;
+        this.drcScheduler = Executors.newSingleThreadScheduledExecutor(r -> {
+            Thread t = new Thread(r, "drc-flight-scheduler");
+            t.setDaemon(true);
+            return t;
+        });
+    }
+
+    @Autowired(required = false)
+    public void setFlightCommandSimulator(FlightCommandSimulator flightCommandSimulator) {
+        this.flightCommandSimulator = flightCommandSimulator;
+    }
+
+    @PreDestroy
+    public void destroy() {
+        drcScheduler.shutdownNow();
     }
 
     @PostConstruct
@@ -201,7 +238,7 @@ public class DrcCommandHandler {
         // drc_force_landing：强制降落（无视障碍物直接降落）
         // 文档来源：Dock2 remote-control.html#强制降落
         registerHandler(DrcMethod.DRC_FORCE_LANDING.methodName(), data -> {
-            state.setDroneModeCode(DRONE_MODE_LANDING);
+            startLanding(DRONE_MODE_LANDING);
             // M-2：mode_code=12(三桨叶降落)待确认，DJI文档中 11=强制降落，待真机验证
             diagnosticRecorder.record(DiagnosticCode.MONITOR_SIMULATOR_INFERENCE, DrcMethod.DRC_FORCE_LANDING.methodName(),
                     "mode_code=12(三桨叶降落)，DJI文档中 11=强制降落，文档未明确 DRC 强制降落对应的 mode_code，待真机验证");
@@ -210,21 +247,25 @@ public class DrcCommandHandler {
                 diagnosticRecorder.record(DiagnosticCode.MONITOR_SIMULATOR_INFERENCE, DrcMethod.DRC_FORCE_LANDING.methodName(),
                         "Dock3 文档（drc.html + remote-control.html）中未找到此方法，待真机验证");
             }
-            log.info("DRC 强制降落：飞行器进入降落状态");
+            log.info("DRC 强制降落：飞行器进入降落状态，开始垂直下降");
             return success();
         });
 
-        // drone_emergency_stop：急停（取消降落/飞行，电机停止）
+        // drone_emergency_stop：急停（取消降落/飞行，电机停止/悬停复位）
         registerHandler(DrcMethod.DRONE_EMERGENCY_STOP.methodName(), data -> {
+            if (flightCommandSimulator != null) {
+                flightCommandSimulator.interruptForManualTakeover();
+            }
+            resetStickState();
             state.setDroneModeCode(DRONE_MODE_STANDBY);
-            log.info("DRC 急停：飞行器停止");
+            log.info("DRC 急停：已中断飞行/降落并归零速度与姿态");
             return success();
         });
 
         // drc_emergency_landing：紧急降落（受避障影响可能中止）
         // 文档来源：Dock2 remote-control.html#紧急降落
         registerHandler(DrcMethod.DRC_EMERGENCY_LANDING.methodName(), data -> {
-            state.setDroneModeCode(DRONE_MODE_LANDING);
+            startLanding(DRONE_MODE_LANDING);
             // M-2：mode_code=12(三桨叶降落)待确认，DJI文档中 10=自动降落，待真机验证
             diagnosticRecorder.record(DiagnosticCode.MONITOR_SIMULATOR_INFERENCE, DrcMethod.DRC_EMERGENCY_LANDING.methodName(),
                     "mode_code=12(三桨叶降落)，DJI文档中 10=自动降落，文档未明确 DRC 紧急降落对应的 mode_code，待真机验证");
@@ -233,7 +274,7 @@ public class DrcCommandHandler {
                 diagnosticRecorder.record(DiagnosticCode.MONITOR_SIMULATOR_INFERENCE, DrcMethod.DRC_EMERGENCY_LANDING.methodName(),
                         "Dock3 文档（drc.html + remote-control.html）中未找到此方法，待真机验证");
             }
-            log.info("DRC 紧急降落：飞行器进入降落状态");
+            log.info("DRC 紧急降落：飞行器进入降落状态，开始垂直下降");
             return success();
         });
     }
@@ -823,14 +864,129 @@ public class DrcCommandHandler {
     }
 
     /**
-     * stick_control 杆量积分：按杆量与消息时间间隔推进无人机位置/高度/偏航（TC-DRC-061~065）。
+     * 本地手动飞行入口（供模拟器 Web 控制台虚拟摇杆/键盘调用，复用与 DRC stick_control 完全相同的运动学积分）。
+     */
+    public void applyManualStick(int roll, int pitch, int throttle, int yaw) {
+        integrateStick(System.nanoTime(), roll, pitch, throttle, yaw);
+    }
+
+    /**
+     * 重置杆量积分基准与瞬时姿态/速度，并取消待触发的回平与降落任务。
+     * <p>用于 drc_mode_exit、drone_emergency_stop、设备关机等场景，避免残留倾角/速度或下次进入产生瞬移。</p>
+     */
+    public synchronized void resetStickState() {
+        lastStickNanos = 0;
+        ScheduledFuture<?> idle = stickIdleFuture;
+        if (idle != null) {
+            idle.cancel(false);
+            stickIdleFuture = null;
+        }
+        stopLanding();
+        state.setAttitudePitch(0.0);
+        state.setAttitudeRoll(0.0);
+        state.setHorizontalSpeed(0.0);
+        state.setVerticalSpeed(0.0);
+        state.setSpeedX(0.0);
+        state.setSpeedY(0.0);
+    }
+
+    /**
+     * 启动平滑垂直降落模拟（drc_force_landing / drc_emergency_landing / 本地手动降落共用）。
+     * <p>立即中断自动指令飞行与杆量回平，置水平速度/倾角归零并设置降落 mode_code，
+     * 随后以 {@link #LANDING_DESCENT_SPEED_MPS} 匀速下降至地面（height=0），落地后切回待机 mode_code=0。</p>
+     */
+    public synchronized void startLanding(int landingModeCode) {
+        if (flightCommandSimulator != null) {
+            flightCommandSimulator.interruptForManualTakeover();
+        }
+        lastStickNanos = 0;
+        ScheduledFuture<?> idle = stickIdleFuture;
+        if (idle != null) {
+            idle.cancel(false);
+            stickIdleFuture = null;
+        }
+        stopLanding();
+        state.setAttitudePitch(0.0);
+        state.setAttitudeRoll(0.0);
+        state.setHorizontalSpeed(0.0);
+        state.setSpeedX(0.0);
+        state.setSpeedY(0.0);
+        state.setDroneModeCode(landingModeCode);
+        state.setVerticalSpeed(state.getDroneHeight() > 0.0 ? -LANDING_DESCENT_SPEED_MPS : 0.0);
+        landingActive = true;
+        landingFuture = drcScheduler.scheduleAtFixedRate(this::advanceLandingStep,
+                LANDING_STEP_MILLIS, LANDING_STEP_MILLIS, TimeUnit.MILLISECONDS);
+    }
+
+    /** 取消正在进行的降落插值任务 */
+    public synchronized void stopLanding() {
+        landingActive = false;
+        ScheduledFuture<?> f = landingFuture;
+        if (f != null) {
+            f.cancel(false);
+            landingFuture = null;
+        }
+    }
+
+    /** 是否正在执行降落模拟 */
+    public boolean isLandingActive() {
+        return landingActive;
+    }
+
+    /** 单步垂直降落迭代（包可见供单测验证） */
+    synchronized void advanceLandingStep() {
+        if (!landingActive) {
+            return;
+        }
+        double step = LANDING_DESCENT_SPEED_MPS * (LANDING_STEP_MILLIS / 1000.0);
+        double currentHeight = state.getDroneHeight();
+        double baseElevation = runtimeConfig.getLocationHeight();
+        if (currentHeight <= step) {
+            state.setDroneHeight(0.0);
+            state.setDroneElevation(baseElevation);
+            state.setVerticalSpeed(0.0);
+            state.setHorizontalSpeed(0.0);
+            state.setSpeedX(0.0);
+            state.setSpeedY(0.0);
+            state.setDroneModeCode(DRONE_MODE_STANDBY);
+            stopLanding();
+            log.info("降落完成：已触地（height=0, mode_code=0）");
+        } else {
+            double newHeight = currentHeight - step;
+            state.setDroneHeight(newHeight);
+            state.setDroneElevation(baseElevation + newHeight);
+            state.setVerticalSpeed(-LANDING_DESCENT_SPEED_MPS);
+        }
+    }
+
+    /** 安排杆量停流超时回平：超过 {@link #STICK_IDLE_TIMEOUT_MILLIS} 未收到新杆量则自动归零倾角与速度 */
+    private synchronized void scheduleStickIdleReset() {
+        ScheduledFuture<?> prev = stickIdleFuture;
+        if (prev != null) {
+            prev.cancel(false);
+        }
+        stickIdleFuture = drcScheduler.schedule(() -> {
+            if (!landingActive) {
+                state.setAttitudePitch(0.0);
+                state.setAttitudeRoll(0.0);
+                state.setHorizontalSpeed(0.0);
+                state.setVerticalSpeed(0.0);
+                state.setSpeedX(0.0);
+                state.setSpeedY(0.0);
+                lastStickNanos = 0;
+            }
+        }, STICK_IDLE_TIMEOUT_MILLIS, TimeUnit.MILLISECONDS);
+    }
+
+    /**
+     * stick_control 杆量积分：按杆量与消息时间间隔推进无人机位置/高度/偏航/速度（TC-DRC-061~065）。
      * <p>简化速度模型：满杆对应最大速度（{@link #STICK_MAX_HORIZONTAL_SPEED_MPS} 等），杆量线性归一化。
      * 位移沿机头方向（attitudeYaw）投影到东北坐标系，经纬度按每度 111320 米换算。
      * 首条消息仅建立时间基准（dt=0 不位移）；断流超过 {@link #STICK_MAX_DT_SECONDS} 按 0.5s 封顶防瞬移。
-     * 在舱（droneInDock）时忽略杆量，与真实设备一致。
+     * 在舱（droneInDock）或强降/急降过程中忽略杆量，与真实设备一致。
      * <p>姿态角模拟：attitudePitch/Roll 随杆量线性映射倾角（前推杆机头下俯为负、右压杆右倾为正），
-     * 不积分（摇杆松开即回平，与真实无人机姿态响应一致）。
-     * <p>结果写入 {@link DeviceState}，由 OSD 0.5Hz 周期上报自然反映到 thing/product/{sn}/osd。
+     * 不积分（摇杆松开或停流超时后自动回平，与真实无人机姿态响应一致）。
+     * <p>结果写入 {@link DeviceState}，由 OSD 与 DRC osd_info_push 周期上报自然反映。
      *
      * @param nowNanos 当前时间戳（纳秒），测试可注入确定性时间
      */
@@ -845,8 +1001,8 @@ public class DrcCommandHandler {
                             + "DJI文档未逐项明确stick_control符号语义，按遥控器摇杆习惯实现，待真机验证");
         }
 
-        // 在舱设备不响应杆量
-        if (state.isDroneInDock()) {
+        // 在舱设备或强降/急降过程中不响应杆量
+        if (state.isDroneInDock() || landingActive) {
             return;
         }
 
@@ -865,42 +1021,72 @@ public class DrcCommandHandler {
         double nRoll = clampStick(roll);
         double nThrottle = clampStick(throttle);
         double nYaw = clampStick(yaw);
+        boolean hasStickInput = nPitch != 0.0 || nRoll != 0.0 || nThrottle != 0.0 || nYaw != 0.0;
 
-        // 偏航积分（度，[0, 360) 归一化）
-        double heading = Math.floorMod(
-                (long) (state.getAttitudeYaw() + STICK_MAX_YAW_RATE_DEG_S * nYaw * dt), 360);
+        // 手动打杆接管：中断正在进行的 flyto/一键起飞插值，避免位置互踩
+        if (hasStickInput && flightCommandSimulator != null) {
+            flightCommandSimulator.interruptForManualTakeover();
+        }
+
+        // 偏航积分（浮点双精度归一化到 [0, 360)，避免高频轻打杆时强转 long 截断卡死）
+        double rawHeading = state.getAttitudeYaw() + STICK_MAX_YAW_RATE_DEG_S * nYaw * dt;
+        double heading = ((rawHeading % 360.0) + 360.0) % 360.0;
         state.setAttitudeYaw(heading);
 
         // 姿态倾角（瞬时映射，不积分）
         state.setAttitudePitch(-nPitch * STICK_MAX_TILT_DEG);  // 前推杆机头下俯为负
         state.setAttitudeRoll(nRoll * STICK_MAX_TILT_DEG);     // 右压杆右倾为正
 
+        // 机体坐标系速度 → 东北坐标系速度（heading 0=北，顺时针增大）
+        double rad = Math.toRadians(heading);
+        double vForward = STICK_MAX_HORIZONTAL_SPEED_MPS * nPitch;
+        double vRight = STICK_MAX_HORIZONTAL_SPEED_MPS * nRoll;
+        double vNorth = vForward * Math.cos(rad) - vRight * Math.sin(rad);
+        double vEast = vForward * Math.sin(rad) + vRight * Math.cos(rad);
+        double vVertical = STICK_MAX_VERTICAL_SPEED_MPS * nThrottle;
+
+        double newHeight = state.getDroneHeight();
         if (dt > 0) {
-            // 机体坐标系速度 → 东北坐标系位移（速度 × dt，heading 0=北，顺时针增大）
-            double rad = Math.toRadians(heading);
-            double vForward = STICK_MAX_HORIZONTAL_SPEED_MPS * nPitch;
-            double vRight = STICK_MAX_HORIZONTAL_SPEED_MPS * nRoll;
-            double east = (vForward * Math.sin(rad) + vRight * Math.cos(rad)) * dt;
-            double north = (vForward * Math.cos(rad) - vRight * Math.sin(rad)) * dt;
+            double east = vEast * dt;
+            double north = vNorth * dt;
 
             double latitude = state.getDroneLatitude() + north / METERS_PER_DEGREE_LATITUDE;
             // 经度每度米数随纬度收缩
             double metersPerDegreeLongitude = METERS_PER_DEGREE_LATITUDE * Math.cos(Math.toRadians(latitude));
             double longitude = state.getDroneLongitude() + east / metersPerDegreeLongitude;
 
-            double dh = STICK_MAX_VERTICAL_SPEED_MPS * nThrottle * dt;
+            double dh = vVertical * dt;
+            double currentHeight = state.getDroneHeight();
+            // 地面下限保护：相对高度不可低于 0m（避免钻入地下）
+            newHeight = Math.max(0.0, currentHeight + dh);
+            double actualDh = newHeight - currentHeight;
 
             state.setDroneLatitude(latitude);
             state.setDroneLongitude(longitude);
-            state.setDroneHeight(state.getDroneHeight() + dh);
-            state.setDroneElevation(state.getDroneElevation() + dh);  // 椭球高 = 机场海拔 + 相对高度
+            state.setDroneHeight(newHeight);
+            state.setDroneElevation(state.getDroneElevation() + actualDh);  // 椭球高 = 机场海拔 + 相对高度
         }
 
+        // 同步速度遥测（OSD horizontal_speed/vertical_speed 与 DRC osd_info_push speed_x/y/z）
+        state.setSpeedX(vNorth);
+        state.setSpeedY(vEast);
+        state.setHorizontalSpeed(Math.hypot(vNorth, vEast));
+        state.setVerticalSpeed(newHeight <= 0.0 && vVertical < 0.0 ? 0.0 : vVertical);
+
+        // 飞行模式联动：在空中或主动打杆时进入手动飞行（mode_code=3）
+        if (hasStickInput || newHeight > 0.0) {
+            state.setDroneModeCode(DRONE_MODE_MANUAL);
+        }
+
+        // 停流超时自动回平姿态与速度（防止平台松杆直接停发 stick_control 后倾角/速度卡住）
+        scheduleStickIdleReset();
+
         log.debug("DRC 杆量积分: roll={}, pitch={}, throttle={}, yaw={}, dt={}s, "
-                        + "lat={}, lng={}, height={}, heading={}",
+                        + "lat={}, lng={}, height={}, heading={}, vH={}, vZ={}",
                 roll, pitch, throttle, yaw, dt,
                 state.getDroneLatitude(), state.getDroneLongitude(),
-                state.getDroneHeight(), state.getAttitudeYaw());
+                state.getDroneHeight(), state.getAttitudeYaw(),
+                state.getHorizontalSpeed(), state.getVerticalSpeed());
     }
 
     /** 杆量归一化到 [-1, 1]：中值 1024 → 0，满杆 1684/364 → ±1（超界截断） */

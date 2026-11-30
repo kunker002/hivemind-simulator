@@ -33,10 +33,12 @@ import ltd.cdmi.hivemind.simulator.handler.AiSimulator;
 import ltd.cdmi.hivemind.simulator.diagnostic.DiagnosticCode;
 import ltd.cdmi.hivemind.simulator.diagnostic.DiagnosticLogRecorder;
 import ltd.cdmi.hivemind.simulator.mqtt.DockTopicSchema;
+import ltd.cdmi.hivemind.simulator.mqtt.DrcConnectionManager;
 import ltd.cdmi.hivemind.simulator.mqtt.DrcMessage;
 import ltd.cdmi.hivemind.simulator.mqtt.MqttClientManager;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 
 import java.util.ArrayList;
@@ -61,6 +63,8 @@ public class DeviceSimulator {
     private static final Logger log = LoggerFactory.getLogger(DeviceSimulator.class);
     /** OSD 上报频率：0.5Hz = 每 2 秒一次 */
     private static final long OSD_INTERVAL_SECONDS = 2;
+    /** DRC 高频遥测轮询节拍（毫秒）：支持最高 10Hz 的 osd_info_push / hsi_info_push 推送 */
+    private static final long DRC_HIGH_FREQ_TICK_MILLIS = 100;
 
     private final SimulatorProperties props;
     private final MqttClientManager mqtt;
@@ -73,8 +77,12 @@ public class DeviceSimulator {
     private final DiagnosticLogRecorder diagnosticRecorder;
     private final DockTopicSchema dockTopicSchema;
     private final AiSimulator aiSimulator;
+    private volatile DrcConnectionManager drcConnections;
 
     private ScheduledExecutorService scheduler;
+    private ScheduledExecutorService drcHighFreqScheduler;
+    private volatile long lastHighFreqOsdPushMs;
+    private volatile long lastHighFreqHsiPushMs;
 
     public DeviceSimulator(SimulatorProperties props, MqttClientManager mqtt, DeviceState state,
                            ObjectMapper objectMapper, RuntimeConfig runtimeConfig,
@@ -95,6 +103,11 @@ public class DeviceSimulator {
         this.diagnosticRecorder = diagnosticRecorder;
         this.dockTopicSchema = dockTopicSchema;
         this.aiSimulator = aiSimulator;
+    }
+
+    @Autowired(required = false)
+    public void setDrcConnections(DrcConnectionManager drcConnections) {
+        this.drcConnections = drcConnections;
     }
 
     /**
@@ -152,6 +165,14 @@ public class DeviceSimulator {
         scheduler.scheduleAtFixedRate(this::publishOsd, 2, OSD_INTERVAL_SECONDS, TimeUnit.SECONDS);
         log.info("OSD 上报调度器已启动，频率 {}Hz", 1.0 / OSD_INTERVAL_SECONDS);
 
+        drcHighFreqScheduler = Executors.newSingleThreadScheduledExecutor(r -> {
+            Thread t = new Thread(r, "drc-osd-scheduler");
+            t.setDaemon(true);
+            return t;
+        });
+        drcHighFreqScheduler.scheduleAtFixedRate(this::tickHighFreqDrc,
+                DRC_HIGH_FREQ_TICK_MILLIS, DRC_HIGH_FREQ_TICK_MILLIS, TimeUnit.MILLISECONDS);
+
         // M-2 诊断日志：Dock OSD 分多条推送的字段分组方案为推断（DJI 文档仅提供 Dock1 示例，Dock3 具体分组未明确）
         String inference = "Dock OSD 分多条推送的字段分组方案：DJI 文档明确「机场的设备属性推送是分多条推送的」并提供 Dock1 示例（3 组），"
             + "但 Dock3 具体字段分组未明确。模拟器按 Dock1 示例的分组模式推断 Dock3 分组（Group1=电源/电池/保养/统计, Group2=任务/图传/媒体, Group3=位置/环境/机械/子设备），待真机验证";
@@ -201,6 +222,9 @@ public class DeviceSimulator {
     public void destroy() {
         if (scheduler != null) {
             scheduler.shutdownNow();
+        }
+        if (drcHighFreqScheduler != null) {
+            drcHighFreqScheduler.shutdownNow();
         }
     }
 
@@ -253,9 +277,62 @@ public class DeviceSimulator {
     }
 
     /**
+     * 高频 DRC 遥测节拍（100ms）：当平台在 drc_mode_enter 指定了 osd_frequency / hsi_frequency 时，
+     * 按对应频率推送 osd_info_push / hsi_info_push（走 DRC 专用连接优先）。
+     */
+    public void tickHighFreqDrc() {
+        if (!state.isOnline() || state.getDrcState() != 2) {
+            return;
+        }
+        long nowMs = System.currentTimeMillis();
+        String drcUpTopic = dockTopicSchema.topic(dockTopicSchema.drcUp(), runtimeConfig.getGatewaySn());
+
+        int osdFreq = state.getDrcOsdFrequency();
+        if (osdFreq > 0) {
+            long intervalMs = Math.max(DRC_HIGH_FREQ_TICK_MILLIS, 1000L / osdFreq);
+            if (nowMs - lastHighFreqOsdPushMs >= intervalMs) {
+                lastHighFreqOsdPushMs = nowMs;
+                try {
+                    publishDrcUp(drcUpTopic, DrcMessage.event(DrcUpMethod.OSD_INFO_PUSH.methodName(), buildOsdInfo()));
+                } catch (Throwable t) {
+                    log.error("高频 DRC osd_info_push 推送异常: {}", t.getMessage(), t);
+                }
+            }
+        }
+
+        int hsiFreq = state.getDrcHsiFrequency();
+        if (hsiFreq > 0) {
+            long intervalMs = Math.max(200L, 1000L / hsiFreq);
+            if (nowMs - lastHighFreqHsiPushMs >= intervalMs) {
+                lastHighFreqHsiPushMs = nowMs;
+                try {
+                    publishDrcUp(drcUpTopic, DrcMessage.event(DrcUpMethod.HSI_INFO_PUSH.methodName(), buildHsiInfo()));
+                } catch (Throwable t) {
+                    log.error("高频 DRC hsi_info_push 推送异常: {}", t.getMessage(), t);
+                }
+            }
+        }
+    }
+
+    /**
+     * drc/up 统一发布入口（TC-DRC-071）：DRC 专用连接在线时走专用连接，离线/未注入时回退主连接。
+     */
+    private void publishDrcUp(String topic, Map<String, Object> message) {
+        if (drcConnections != null && drcConnections.isActive()) {
+            try {
+                drcConnections.publishUp(topic, objectMapper.writeValueAsString(message));
+                return;
+            } catch (Exception e) {
+                log.error("drc/up 序列化失败 topic={}: {}", topic, e.getMessage(), e);
+            }
+        }
+        mqtt.publishJson(topic, message);
+    }
+
+    /**
      * 推送 DRC 事件到 drc/up（仅 DRC 模式激活时调用）。
-     * <p>DRC 消息格式：{@code {method, data, seq}}，与 OSD 格式不同。</p>
-     * <p>推送频率与 OSD 一致（0.5Hz），由 {@link #publishOsd()} 统一调度。</p>
+     * <p>DRC 消息格式：{@code {method, data, timestamp}}，走 DRC 专用连接优先。</p>
+     * <p>常规状态由 {@link #publishOsd()} 按 0.5Hz 推送；osd_info_push / hsi_info_push 在未指定高频时随本周期推送。</p>
      */
     private void publishDrcEvents() {
         String drcUpTopic = dockTopicSchema.topic(dockTopicSchema.drcUp(), runtimeConfig.getGatewaySn());
@@ -267,22 +344,26 @@ public class DeviceSimulator {
         droneState.put("night_lights_state", state.isNightLightsState() ? 1 : 0);
         droneState.put("landing_type", 0);
         droneState.put("landing_protection_type", 0);
-        mqtt.publishJson(drcUpTopic, DrcMessage.event(DrcUpMethod.DRC_DRONE_STATE_PUSH.methodName(), droneState));
+        publishDrcUp(drcUpTopic, DrcMessage.event(DrcUpMethod.DRC_DRONE_STATE_PUSH.methodName(), droneState));
 
         // drc_camera_state_push：相机状态
-        mqtt.publishJson(drcUpTopic, DrcMessage.event(DrcUpMethod.DRC_CAMERA_STATE_PUSH.methodName(), buildDrcCameraState()));
+        publishDrcUp(drcUpTopic, DrcMessage.event(DrcUpMethod.DRC_CAMERA_STATE_PUSH.methodName(), buildDrcCameraState()));
 
         // drc_camera_osd_info_push：摄像头 OSD
-        mqtt.publishJson(drcUpTopic, DrcMessage.event(DrcUpMethod.DRC_CAMERA_OSD_INFO_PUSH.methodName(), buildDrcCameraOsdInfo()));
+        publishDrcUp(drcUpTopic, DrcMessage.event(DrcUpMethod.DRC_CAMERA_OSD_INFO_PUSH.methodName(), buildDrcCameraOsdInfo()));
 
-        // hsi_info_push：避障信息上报
-        mqtt.publishJson(drcUpTopic, DrcMessage.event(DrcUpMethod.HSI_INFO_PUSH.methodName(), buildHsiInfo()));
+        // hsi_info_push：避障信息上报（未启用高频调度时在 0.5Hz 周期推送）
+        if (state.getDrcHsiFrequency() <= 0) {
+            publishDrcUp(drcUpTopic, DrcMessage.event(DrcUpMethod.HSI_INFO_PUSH.methodName(), buildHsiInfo()));
+        }
 
         // delay_info_push：图传链路延时信息上报
-        mqtt.publishJson(drcUpTopic, DrcMessage.event(DrcUpMethod.DELAY_INFO_PUSH.methodName(), buildDelayInfo()));
+        publishDrcUp(drcUpTopic, DrcMessage.event(DrcUpMethod.DELAY_INFO_PUSH.methodName(), buildDelayInfo()));
 
-        // osd_info_push：高频 osd 信息上报
-        mqtt.publishJson(drcUpTopic, DrcMessage.event(DrcUpMethod.OSD_INFO_PUSH.methodName(), buildOsdInfo()));
+        // osd_info_push：高频 osd 信息上报（未启用高频调度时在 0.5Hz 周期推送）
+        if (state.getDrcOsdFrequency() <= 0) {
+            publishDrcUp(drcUpTopic, DrcMessage.event(DrcUpMethod.OSD_INFO_PUSH.methodName(), buildOsdInfo()));
+        }
 
         // Phase 4: PSDK + AI 事件推送（Dock3 专属）。
         // SDK DrcMethod/DrcUpMethod 明确 Dock3 独有，Dock1/Dock2 在 DRC 模式下不推送，
@@ -301,7 +382,7 @@ public class DeviceSimulator {
         Map<String, Object> floatWindow = new LinkedHashMap<>();
         floatWindow.put("psdk_index", 0);
         floatWindow.put("floating_window_text", "");
-        mqtt.publishJson(drcUpTopic, DrcMessage.event(DrcUpMethod.DRC_PSDK_FLOATING_WINDOW_TEXT.methodName(), floatWindow));
+        publishDrcUp(drcUpTopic, DrcMessage.event(DrcUpMethod.DRC_PSDK_FLOATING_WINDOW_TEXT.methodName(), floatWindow));
 
         // drc_psdk_state_info：探照灯状态上报
         Map<String, Object> lightState = new LinkedHashMap<>();
@@ -321,7 +402,7 @@ public class DeviceSimulator {
         light.put("wide_field_mode", false);
         light.put("light_gimbal_control", false);
         lightState.put("light", light);
-        mqtt.publishJson(drcUpTopic, DrcMessage.event(DrcUpMethod.DRC_PSDK_STATE_INFO.methodName(), lightState));
+        publishDrcUp(drcUpTopic, DrcMessage.event(DrcUpMethod.DRC_PSDK_STATE_INFO.methodName(), lightState));
 
         // drc_psdk_state_info：喊话器状态上报（设备标识见 PsdkConstants，与 state topic 共用同一真相源）
         Map<String, Object> speakerState = new LinkedHashMap<>();
@@ -343,7 +424,7 @@ public class DeviceSimulator {
         speaker.put("tts_language", 0);  // 0=中文
         speaker.put("tts_speed", 50);
         speakerState.put("speaker", speaker);
-        mqtt.publishJson(drcUpTopic, DrcMessage.event(DrcUpMethod.DRC_PSDK_STATE_INFO.methodName(), speakerState));
+        publishDrcUp(drcUpTopic, DrcMessage.event(DrcUpMethod.DRC_PSDK_STATE_INFO.methodName(), speakerState));
 
         // drc_speaker_play_progress：喊话器播放进度（仅在播放中时推送）
         if (state.isSpeakerPlaying()) {
@@ -356,7 +437,7 @@ public class DeviceSimulator {
             progress.put("percent", 100);
             playProgress.put("progress", progress);
             playProgress.put("md5", "");
-            mqtt.publishJson(drcUpTopic, DrcMessage.event(DrcUpMethod.DRC_SPEAKER_PLAY_PROGRESS.methodName(), playProgress));
+            publishDrcUp(drcUpTopic, DrcMessage.event(DrcUpMethod.DRC_SPEAKER_PLAY_PROGRESS.methodName(), playProgress));
         }
 
         // drc_psdk_ui_resource：PSDK UI 资源包
@@ -364,12 +445,12 @@ public class DeviceSimulator {
         uiResource.put("psdk_index", 0);
         uiResource.put("psdk_ready", 1);
         uiResource.put("object_key", "psdk_config/0/ui_resource.tar.gz");
-        mqtt.publishJson(drcUpTopic, DrcMessage.event(DrcUpMethod.DRC_PSDK_UI_RESOURCE.methodName(), uiResource));
+        publishDrcUp(drcUpTopic, DrcMessage.event(DrcUpMethod.DRC_PSDK_UI_RESOURCE.methodName(), uiResource));
 
         // drc_ai_info_push：AI 状态上报
         // 状态由 AiSimulator 维护，确保定时推送与指令触发的推送使用同一数据源
         Map<String, Object> aiInfo = aiSimulator.buildAiInfo();
-        mqtt.publishJson(drcUpTopic, DrcMessage.event(DrcUpMethod.DRC_AI_INFO_PUSH.methodName(), aiInfo));
+        publishDrcUp(drcUpTopic, DrcMessage.event(DrcUpMethod.DRC_AI_INFO_PUSH.methodName(), aiInfo));
     }
 
     /**
@@ -561,8 +642,10 @@ public class DeviceSimulator {
         data.put("longitude", state.getDroneLongitude());
         data.put("height", state.getDroneHeight());
         data.put("elevation", state.getDroneElevation());
-        data.put("speed_x", state.getHorizontalSpeed());
-        data.put("speed_y", 0.0);
+        double speedX = (state.getSpeedX() == 0.0 && state.getSpeedY() == 0.0)
+                ? state.getHorizontalSpeed() : state.getSpeedX();
+        data.put("speed_x", speedX);
+        data.put("speed_y", state.getSpeedY());
         data.put("speed_z", state.getVerticalSpeed());
         data.put("gimbal_pitch", state.getGimbalPitch());
         data.put("gimbal_roll", state.getGimbalRoll());

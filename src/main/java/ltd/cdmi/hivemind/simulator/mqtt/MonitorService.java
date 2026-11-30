@@ -561,6 +561,38 @@ public class MonitorService {
         }
     }
 
+    /** DRC 下行指令递增序列号 */
+    private final java.util.concurrent.atomic.AtomicInteger drcSeq = new java.util.concurrent.atomic.AtomicInteger(1);
+
+    /**
+     * 下发 DRC 控制指令到设备（thing/product/{sn}/drc/down）。
+     * <p>DRC 消息格式：{@code {method, data, seq}}。stick_control 等高频指令无回包，立即返回 seq。</p>
+     * @param sn     网关设备 SN
+     * @param method DRC 方法名（如 stick_control、drone_emergency_stop、drc_force_landing）
+     * @param data   指令数据
+     * @return 本次下发的 seq 序列号
+     */
+    public int sendDrcCommand(String sn, String method, Map<String, Object> data) {
+        if (mqttClient == null || !mqttClient.isConnected()) {
+            throw new IllegalStateException("监控器未连接");
+        }
+        int seq = drcSeq.getAndIncrement();
+        Map<String, Object> payload = new LinkedHashMap<>();
+        payload.put("method", method);
+        payload.put("data", data != null ? data : Collections.emptyMap());
+        payload.put("seq", seq);
+
+        String topic = dockTopicSchema.topic(dockTopicSchema.drcDown(), sn);
+        try {
+            String json = objectMapper.writeValueAsString(payload);
+            mqttClient.publish(topic, json);
+            log.debug("监控器下发 DRC 指令: sn={}, method={}, seq={}", sn, method, seq);
+            return seq;
+        } catch (Exception e) {
+            throw new RuntimeException("下发 DRC 指令失败: " + e.getMessage());
+        }
+    }
+
     /**
      * 下发属性设置到设备（property/set）。
      * <p>用于设置 accessMode=rw 的属性，如 silent_mode。</p>

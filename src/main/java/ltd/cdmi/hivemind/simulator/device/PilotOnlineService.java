@@ -159,8 +159,9 @@ public class PilotOnlineService {
                 return DockOnlineService.OnlineResult.fail(DiagnosticCode.PLATFORM_NO_REPLY, DockOnlineService.OnlineResult.STEP_UPDATE_TOPO);
             }
             state.setOnline(true);
-            // Pilot 模式飞行器始终激活（遥控器直接控制，无收纳概念）
+            // Pilot 模式飞行器始终激活且不在舱内（遥控器直接控制，无机场收纳概念；避免 stick_control 被在舱守卫拦截）
             state.setDroneActivated(true);
+            state.setDroneInDock(false);
             publishLiveCapacity();
             publishControllerState();
             publishDroneState();

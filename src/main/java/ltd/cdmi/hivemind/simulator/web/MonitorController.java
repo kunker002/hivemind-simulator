@@ -228,6 +228,32 @@ public class MonitorController {
         return result;
     }
 
+    /** 下发 DRC 控制指令（thing/product/{sn}/drc/down），用于 stick_control 摇杆控飞、急停、强降等 */
+    @PostMapping("/drc-command")
+    public Map<String, Object> drcCommand(@RequestBody Map<String, Object> body) {
+        String sn = String.valueOf(body.getOrDefault("sn", "")).trim();
+        String method = String.valueOf(body.getOrDefault("method", "")).trim();
+        Object data = body.get("data");
+
+        Map<String, Object> result = new LinkedHashMap<>();
+        if (sn.isEmpty() || method.isEmpty()) {
+            result.put("success", false);
+            result.put("message", "缺少参数 sn 或 method");
+            return result;
+        }
+        try {
+            @SuppressWarnings("unchecked")
+            Map<String, Object> dataMap = data instanceof Map ? (Map<String, Object>) data : Collections.emptyMap();
+            int seq = monitorService.sendDrcCommand(sn, method, dataMap);
+            result.put("success", true);
+            result.put("seq", seq);
+        } catch (Exception e) {
+            result.put("success", false);
+            result.put("message", e.getMessage());
+        }
+        return result;
+    }
+
     /** 下发属性设置（property/set），用于设置 accessMode=rw 的属性 */
     @PostMapping("/property-set")
     public Map<String, Object> propertySet(@RequestBody Map<String, Object> body) {

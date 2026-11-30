@@ -34,6 +34,7 @@ import ltd.cdmi.hivemind.simulator.mqtt.DrcConnectionManager;
 import ltd.cdmi.hivemind.simulator.mqtt.MqttClientManager;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 
 import java.util.EnumSet;
@@ -70,6 +71,10 @@ public class AuthFlowHandler {
 
     private static final Logger log = LoggerFactory.getLogger(AuthFlowHandler.class);
 
+    /** DRC 高频推送频率上限（Hz），防止平台下发过高频率导致 Broker 压力过大 */
+    private static final int MAX_DRC_OSD_FREQUENCY = 10;
+    private static final int MAX_DRC_HSI_FREQUENCY = 5;
+
     /** DRC 模式切换指令（Pilot + Dock 共用） */
     private static final Set<ServiceMethod> DRC_MODE_METHODS = EnumSet.of(
             ServiceMethod.DRC_MODE_ENTER, ServiceMethod.DRC_MODE_EXIT);
@@ -91,6 +96,7 @@ public class AuthFlowHandler {
     private final DiagnosticLogRecorder diagnosticRecorder;
     private final DockTopicSchema dockTopicSchema;
     private final DrcConnectionManager drcConnections;
+    private volatile DrcCommandHandler drcCommandHandler;
 
     /** 当前云控授权列表（pushMode=1 状态），初始为空 */
     private volatile List<String> cloudControlAuth = List.of();
@@ -109,6 +115,11 @@ public class AuthFlowHandler {
         this.diagnosticRecorder = diagnosticRecorder;
         this.dockTopicSchema = dockTopicSchema;
         this.drcConnections = drcConnections;
+    }
+
+    @Autowired(required = false)
+    public void setDrcCommandHandler(DrcCommandHandler drcCommandHandler) {
+        this.drcCommandHandler = drcCommandHandler;
     }
 
     /**
@@ -185,8 +196,15 @@ public class AuthFlowHandler {
             log.info("DRC 上报频率: hsi_frequency={}, osd_frequency={}", req.hsiFrequency(), req.osdFrequency());
         }
 
+        // 生效 osd_frequency / hsi_frequency（优先取 req，其次回退解析 JSON 字段）
+        int osdFreq = parseFrequency(req != null ? req.osdFrequency() : null, data, "osd_frequency", MAX_DRC_OSD_FREQUENCY);
+        int hsiFreq = parseFrequency(req != null ? req.hsiFrequency() : null, data, "hsi_frequency", MAX_DRC_HSI_FREQUENCY);
+        state.setDrcOsdFrequency(osdFreq);
+        state.setDrcHsiFrequency(hsiFreq);
+        state.setControlMode(1);
+
         state.setDrcState(2);
-        log.info("已进入 DRC 模式");
+        log.info("已进入 DRC 模式（osd_frequency={}Hz, hsi_frequency={}Hz）", osdFreq, hsiFreq);
         publishDrcState(2);
 
         // 按真机方式建立 DRC 专用连接（TC-DRC-067）：用平台下发的 client_id/username 建连，
@@ -204,13 +222,29 @@ public class AuthFlowHandler {
         return Map.of("result", 0);
     }
 
+    private int parseFrequency(Integer parsedValue, JsonNode data, String field, int maxHz) {
+        int val = 0;
+        if (parsedValue != null && parsedValue > 0) {
+            val = parsedValue;
+        } else if (data != null && data.has(field)) {
+            val = data.path(field).asInt(0);
+        }
+        return val <= 0 ? 0 : Math.min(val, maxHz);
+    }
+
     /**
      * 退出 DRC 模式。
      * <p>设 drcState=0(空闲)，断开 DRC 专用连接（TC-DRC-069，路由回退主连接），
-     * 通过 state topic 上报 drc_state 变更。</p>
+     * 复位云端控制状态与杆量积分基准，通过 state topic 上报 drc_state 变更。</p>
      */
     private Map<String, Object> handleDrcModeExit() {
         state.setDrcState(0);
+        state.setControlMode(0);
+        state.setDrcOsdFrequency(0);
+        state.setDrcHsiFrequency(0);
+        if (drcCommandHandler != null) {
+            drcCommandHandler.resetStickState();
+        }
         drcConnections.disconnect("drc_mode_exit");
         log.info("已退出 DRC 模式");
         publishDrcState(0);
