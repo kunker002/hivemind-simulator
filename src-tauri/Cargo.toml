@@ -1,6 +1,6 @@
 [package]
 name = "dji-dock-simulator"
-version = "1.4.10"
+version = "1.4.11"
 description = "DJI Dock 机场模拟器桌面应用"
 edition = "2021"
 

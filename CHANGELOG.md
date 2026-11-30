@@ -4,6 +4,23 @@
 
 ## [Unreleased]
 
+## [v1.4.11] - 2026-11-30
+
+### 新增
+- **监控器 DRC 手动控飞**：`MonitorService` / `MonitorController` 新增 `POST /api/monitor/drc-command` 接口向 `thing/product/{sn}/drc/down` 下发标准 DRC 指令；`monitor.html` 飞行控制弹窗新增急停 / 强制降落 / 紧急降落快捷按钮、低/中/全速档位切换、双虚拟控制盘与键盘控飞（`W/S/A/D` + `↑/↓/←/→` + `Space` 悬停，5Hz 发送，松键/关窗/失焦自动回中悬停）
+- **模拟器本地手动飞行**：`SimulatorController` 新增 `/api/flight/manual-takeoff`、`/api/flight/manual-stick`、`/api/flight/manual-land`、`/api/flight/manual-return-dock` 接口，`/api/drone/position` 补充航向/姿态/速度字段；Dock 与 Pilot 面板均新增「手动飞行」弹窗入口，支持虚拟摇杆与键盘控飞并实时联动高德地图轨迹
+- **DRC 高频遥测与手动飞行闭环**：`drc_mode_enter` 解析并生效 `osd_frequency` / `hsi_frequency` 高频调度，`controlMode` 随 DRC 进入/退出与控制权抢夺联动；`drc_force_landing` / `drc_emergency_landing` 实现 3m/s 平滑垂直降落至地面切回待机，`drone_emergency_stop` 与手动打杆中断正在进行的自动飞行插值；OSD `home_distance` 改为动态计算
+
+### 修复
+- **Pilot 模式 `stick_control` 被在舱守卫拦截**：`PilotOnlineService.online()` 上线时置 `droneInDock=false`，解决 Pilot 模式未执行过 `takeoff_to_point` 时摇杆指令被静默丢弃的问题
+- **偏航角积分截断卡死**：`DrcCommandHandler.integrateStick` 偏航积分由 `(long)` 强转改为双精度浮点归一化 `[0, 360)`，修复 10Hz 轻推偏航杆因小数截断导致航向不动的问题
+- **油门下降无地面下限**：`stick_control` 下降高度钳位 `>= 0.0m` 并归零向下垂直速度，防止飞入地下
+- **DRC 周期遥测未走专用连接**：`DeviceSimulator.publishDrcEvents()` / `publishPsdkAndAiEvents()` 改为优先通过 `DrcConnectionManager.publishUp()` 发布到 DRC 专用连接
+- **手动飞行速度/模式/停流回平缺失**：`integrateStick` 同步写入 `horizontalSpeed`、`verticalSpeed`、`speedX`、`speedY` 并切入 `mode_code=3`（手动飞行），600ms 停流后自动回平姿态与速度；前端 `droneStatusLabel` 补齐 `3`（手动飞行）、`11`（强制降落）、`12`（降落中）映射
+
+### 测试
+- 新增 `ManualFlightClosureTest`（9 个单元测试），覆盖偏航双精度积分、地面下限、速度/模式/停流回平、强降与急停闭环、Pilot 不在舱、DRC 专用连接高频推送、AuthFlow 频率/复位、本地手动飞行 REST 接口与监控器 DRC 指令下发
+
 ## [v1.4.10] - 2026-09-17
 
 ### 修复
