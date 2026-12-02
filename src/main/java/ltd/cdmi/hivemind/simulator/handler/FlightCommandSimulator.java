@@ -85,8 +85,12 @@ public class FlightCommandSimulator {
     /** 失联后降落/返航完成模拟延迟（秒） */
     private static final long RC_LOST_DELAY_SECONDS = 5;
 
-    /** 无人机 mode_code：待机（悬停） */
+    /** 无人机 mode_code：待机（地面待机） */
     private static final int DRONE_MODE_STANDBY = 0;
+    /** 无人机 mode_code：手动飞行（空中悬停 / 手动控制，非航线/非自动任务时的空中态） */
+    private static final int DRONE_MODE_MANUAL = 3;
+    /** 无人机 mode_code：自动起飞 */
+    private static final int DRONE_MODE_AUTO_TAKEOFF = 4;
     /** 无人机 mode_code：自动返航 */
     private static final int DRONE_MODE_AUTO_RTH = 9;
     /**
@@ -96,6 +100,8 @@ public class FlightCommandSimulator {
      * 当前使用 12，已有 M-2 诊断日志记录（trigger_rc_lost）。
      */
     private static final int DRONE_MODE_LANDING = 12;
+    /** 无人机 mode_code：指令飞行（takeoff_to_point / fly_to_point 执行中，DJI DroneModeCode.LIVE_FLIGHT_CONTROLS=17） */
+    private static final int DRONE_MODE_LIVE_FLIGHT = 17;
 
     private final SimulatorProperties props;
     private final MqttClientManager mqtt;
@@ -108,6 +114,8 @@ public class FlightCommandSimulator {
     /** fly_to_point 延迟任务引用（wayline_progress + wayline_ok），fly_to_point_stop 时取消 */
     private ScheduledFuture<?> flyToPointProgressFuture;
     private ScheduledFuture<?> flyToPointOkFuture;
+    /** takeoff_to_point 延迟任务引用，新起飞或手动接管时取消，避免旧回调覆写 mode_code */
+    private final List<ScheduledFuture<?>> takeoffFutures = new ArrayList<>();
 
     /** 位置插值任务（TC-FLY-033~035）：向 flyto/一键起飞目标点匀速推进 */
     private ScheduledFuture<?> interpFuture;
@@ -197,8 +205,8 @@ public class FlightCommandSimulator {
         // 停止位置插值（TC-FLY-035）：无人机悬停在当前位置（非起点、非目标点）
         stopFlightInterpolation();
 
-        // 上报 fly_to_point_progress(wayline_cancel) — 无人机在当前位置悬停
-        state.setDroneModeCode(5); // 飞行中悬停
+        // 上报 fly_to_point_progress(wayline_cancel) — 无人机在当前位置悬停（mode_code=3 手动飞行/空中悬停）
+        state.setDroneModeCode(DRONE_MODE_MANUAL);
         Map<String, Object> data = new LinkedHashMap<>();
         data.put("fly_to_id", flyToId != null ? flyToId : "");
         data.put("status", "wayline_cancel");
@@ -465,7 +473,20 @@ public class FlightCommandSimulator {
             flyToPointOkFuture.cancel(false);
             flyToPointOkFuture = null;
         }
+        cancelTakeoffFutures();
         stopFlightInterpolation();
+    }
+
+    /** 取消尚未触发的 takeoff_to_point 进度调度任务 */
+    private void cancelTakeoffFutures() {
+        synchronized (takeoffFutures) {
+            for (ScheduledFuture<?> f : takeoffFutures) {
+                if (f != null) {
+                    f.cancel(false);
+                }
+            }
+            takeoffFutures.clear();
+        }
     }
 
     /**
@@ -503,7 +524,7 @@ public class FlightCommandSimulator {
             state.setDroneElevation(newElevation);
             state.setDroneHeight(newElevation - baseHeight);  // 相对起飞点高度
 
-            // 到达判定：水平已到目标点且垂直已到目标椭球高 → 精确落位并停止
+            // 到达判定：水平已到目标点且垂直已到目标椭球高 → 精确落位、停止插值并转悬停（mode_code=3）
             boolean horizontalArrived = ratio >= 1.0;
             boolean verticalArrived = Math.abs(interpTargetElevation - newElevation) < 1e-9;
             if (horizontalArrived && verticalArrived) {
@@ -512,6 +533,9 @@ public class FlightCommandSimulator {
                 state.setDroneElevation(interpTargetElevation);
                 state.setDroneHeight(interpTargetElevation - baseHeight);
                 stopFlightInterpolation();
+                if (state.getDroneModeCode() == DRONE_MODE_LIVE_FLIGHT) {
+                    state.setDroneModeCode(DRONE_MODE_MANUAL);
+                }
                 log.debug("flyto 插值到达目标点: ({},{},椭球高{})",
                         interpTargetLat, interpTargetLng, interpTargetElevation);
             }
@@ -551,9 +575,9 @@ public class FlightCommandSimulator {
             startFlightInterpolation(targetLat, targetLng, targetHeight, maxSpeed);
         }
 
-        // wayline_progress（执行中）
+        // wayline_progress（执行中：mode_code=17 指令飞行，非 5=航线飞行）
         flyToPointProgressFuture = scheduler.schedule(() -> {
-            state.setDroneModeCode(5); // 飞行中
+            state.setDroneModeCode(DRONE_MODE_LIVE_FLIGHT);
             Map<String, Object> data = new LinkedHashMap<>();
             data.put("fly_to_id", flyToId);
             data.put("status", "wayline_progress");
@@ -565,8 +589,9 @@ public class FlightCommandSimulator {
             publishEvent(EventMethod.FLY_TO_POINT_PROGRESS, bid, data);
         }, PROGRESS_INTERVAL_SECONDS, TimeUnit.SECONDS);
 
-        // wayline_ok（完成）：事件保持固定调度，位置由插值独立推进（TC-FLY-033 事件与位置解耦）
+        // wayline_ok（到达目标点悬停：mode_code=3 手动飞行/空中悬停）
         flyToPointOkFuture = scheduler.schedule(() -> {
+            state.setDroneModeCode(DRONE_MODE_MANUAL);
             Map<String, Object> data = new LinkedHashMap<>();
             data.put("fly_to_id", flyToId);
             data.put("status", "wayline_ok");
@@ -581,11 +606,15 @@ public class FlightCommandSimulator {
 
     /**
      * 调度 takeoff_to_point_progress 事件序列：task_ready → wayline_progress → wayline_ok → task_finish。
+     * <p>状态流转对齐 DJI Cloud API 枚举：自动起飞(4) → 指令飞行(17) → 到达目标点悬停(3)，
+     * 不再误用航线飞行(5)。Dock 模式下同步开舱并置机场作业中(dock.mode_code=4)。</p>
      * @param securityTakeoffHeight 安全起飞高度（相对起飞点 ALT，m），>0 时轨迹含垂直上升阶段
      */
     private void scheduleTakeoffProgress(String bid, String flightId, String trackId,
                                           double targetLat, double targetLng, double targetHeight,
                                           double securityTakeoffHeight) {
+        cancelTakeoffFutures();
+
         double startLat = state.getDroneLatitude();
         double startLng = state.getDroneLongitude();
         double startHeight = state.getDroneElevation();
@@ -603,17 +632,21 @@ public class FlightCommandSimulator {
             startFlightInterpolation(targetLat, targetLng, targetHeight, maxSpeed);
         }
 
-        // task_ready（准备起飞）：激活无人机、出舱、mode_code=4（自动起飞）
-        scheduler.schedule(() -> {
+        // task_ready（准备起飞）：激活无人机、出舱、开舱/作业中、mode_code=4（自动起飞）
+        ScheduledFuture<?> f1 = scheduler.schedule(() -> {
             state.setDroneActivated(true);
             state.setDroneInDock(false);
-            state.setDroneModeCode(4); // 自动起飞
+            if (runtimeConfig.getDeviceMode() != DeviceMode.PILOT) {
+                state.setDockModeCode(4); // 作业中
+                state.setCoverOpen(true);
+            }
+            state.setDroneModeCode(DRONE_MODE_AUTO_TAKEOFF);
             publishTakeoffProgress(bid, flightId, trackId, "task_ready",
                     0, distance, remainingTime, pathPoints);
         }, PROGRESS_INTERVAL_SECONDS, TimeUnit.SECONDS);
-        // wayline_progress（执行中：爬升到安全起飞高度，mode_code=5 飞行中）
-        scheduler.schedule(() -> {
-            state.setDroneModeCode(5); // 飞行中
+        // wayline_progress（执行中：爬升到安全起飞高度并飞往目标点，mode_code=17 指令飞行）
+        ScheduledFuture<?> f2 = scheduler.schedule(() -> {
+            state.setDroneModeCode(DRONE_MODE_LIVE_FLIGHT);
             // 爬升段快照：插值垂直速度 3m/s 在 4s 时刻已推进约 12m，
             // 不足 security_takeoff_height 时补齐到安全高度（保证爬升段语义，插值继续向目标推进）
             if (state.getDroneHeight() < securityTakeoffHeight) {
@@ -623,17 +656,25 @@ public class FlightCommandSimulator {
             publishTakeoffProgress(bid, flightId, trackId, "wayline_progress",
                     0, distance, remainingTime, pathPoints);
         }, PROGRESS_INTERVAL_SECONDS * 2, TimeUnit.SECONDS);
-        // wayline_ok（到达目标点）：事件保持固定调度，位置/高度由插值独立推进（TC-FLY-034）
-        scheduler.schedule(() -> {
+        // wayline_ok（到达目标点悬停）：先更新 mode_code=3（手动飞行/空中悬停）再推送事件
+        ScheduledFuture<?> f3 = scheduler.schedule(() -> {
+            state.setDroneModeCode(DRONE_MODE_MANUAL);
             publishTakeoffProgress(bid, flightId, trackId, "wayline_ok",
                     1, 0, 0, pathPoints);
         }, PROGRESS_INTERVAL_SECONDS * 3, TimeUnit.SECONDS);
-        // task_finish（任务完成）：mode_code=5 飞行中，位置由插值推进
-        scheduler.schedule(() -> {
+        // task_finish（一键起飞任务完成，悬停等待后续指令）：先确保 mode_code=3 再推送事件
+        ScheduledFuture<?> f4 = scheduler.schedule(() -> {
+            state.setDroneModeCode(DRONE_MODE_MANUAL);
             publishTakeoffProgress(bid, flightId, trackId, "task_finish",
                     1, 0, 0, pathPoints);
-            state.setDroneModeCode(5); // 飞行中
         }, PROGRESS_INTERVAL_SECONDS * 4, TimeUnit.SECONDS);
+
+        synchronized (takeoffFutures) {
+            takeoffFutures.add(f1);
+            takeoffFutures.add(f2);
+            takeoffFutures.add(f3);
+            takeoffFutures.add(f4);
+        }
     }
 
     private void publishTakeoffProgress(String bid, String flightId, String trackId,

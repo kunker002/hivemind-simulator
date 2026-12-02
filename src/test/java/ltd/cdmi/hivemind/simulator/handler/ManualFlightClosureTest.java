@@ -533,6 +533,74 @@ class ManualFlightClosureTest {
         handler.destroy();
     }
 
+    @DisplayName("指令飞行 mode_code 流转：takeoff_to_point(4→17→3) 与 fly_to_point_stop(3)，不再误报航线飞行(5)")
+    @Test
+    void liveFlightTakeoffAndFlyToStopUseCorrectModeCodes() throws Exception {
+        ObjectMapper om = new ObjectMapper();
+        MqttClientManager mqtt = mock(MqttClientManager.class);
+        when(mqtt.isConnected()).thenReturn(true);
+        DeviceState state = new DeviceState();
+        state.setOnline(true);
+        state.setDroneInDock(true);
+        state.setDroneLatitude(30.67);
+        state.setDroneLongitude(104.07);
+        state.setDroneElevation(500.0);
+        RuntimeConfig rc = runtimeConfig();
+        FlightCommandSimulator flightSim = new FlightCommandSimulator(
+                testProps(), mqtt, state, rc, mock(DiagnosticLogRecorder.class), new DockTopicSchema());
+
+        // 1. fly_to_point_stop 悬停应切入 mode_code=3（手动飞行/空中悬停），绝非 5（航线飞行）
+        state.setCurrentFlyToId("fly-stop-test");
+        flightSim.handleFlyToPointStop("bid-stop");
+        assertEquals(3, state.getDroneModeCode(), "fly_to_point_stop 后应进入悬停 mode_code=3");
+
+        // 2. takeoff_to_point：task_ready(4 + 机场作业/开舱) → wayline_progress(17 指令飞行) → task_finish(3 悬停)
+        String takeoffJson = """
+                {
+                  "flight_id": "FLIGHT-MODE-CHECK",
+                  "target_latitude": 30.671,
+                  "target_longitude": 104.07,
+                  "target_height": 530,
+                  "security_takeoff_height": 20,
+                  "rth_altitude": 50,
+                  "rth_mode": 1,
+                  "rc_lost_action": 1,
+                  "max_speed": 10
+                }
+                """;
+        flightSim.handleTakeoffToPoint(om.readTree(takeoffJson), "bid-takeoff");
+
+        Thread.sleep(2500);
+        assertEquals(4, state.getDroneModeCode(), "task_ready 阶段应为 4（自动起飞）");
+        assertEquals(4, state.getDockModeCode(), "一键起飞期间机场应为 4（作业中）");
+        assertTrue(state.isCoverOpen(), "一键起飞期间机场舱盖应打开");
+
+        Thread.sleep(2000);
+        assertEquals(17, state.getDroneModeCode(), "wayline_progress 阶段应为 17（指令飞行），非 5（航线飞行）");
+
+        Thread.sleep(4500);
+        assertEquals(3, state.getDroneModeCode(), "takeoff_to_point 完成后应为 3（手动飞行/空中悬停），供平台悬停节点验收");
+        flightSim.destroy();
+    }
+
+    @DisplayName("return_home_cancel 取消返航后 mode_code 从 9（自动返航）切回 3（空中悬停）")
+    @Test
+    void returnHomeCancelTransitionsModeCodeToHover() throws Exception {
+        ObjectMapper om = new ObjectMapper();
+        DeviceState state = flyingState();
+        state.setDroneModeCode(9);
+        WaylineTaskSimulator waylineSim = new WaylineTaskSimulator(
+                testProps(), mock(MqttClientManager.class), state, om,
+                mock(ServiceCommandHandler.class), mock(MediaUploadSimulator.class),
+                runtimeConfig(), mock(DiagnosticLogRecorder.class), new DockTopicSchema());
+        Method handleCmd = WaylineTaskSimulator.class.getDeclaredMethod("handleWaylineCommand", String.class, JsonNode.class, String.class);
+        handleCmd.setAccessible(true);
+
+        handleCmd.invoke(waylineSim, "return_home_cancel", om.nullNode(), "bid-rth-cancel");
+        assertEquals(3, state.getDroneModeCode(), "取消返航后应切回空中悬停 mode_code=3");
+        waylineSim.destroy();
+    }
+
     private void drcHandlerDestroySafe(DrcCommandHandler handler) {
         handler.destroy();
     }

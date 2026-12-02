@@ -673,6 +673,9 @@ public class WaylineTaskSimulator {
      */
     private Map<String, Object> handleReturnHomeCancel() {
         stopProgressTask(); // 取消返航延迟任务
+        if (state.getDroneModeCode() == 9) {
+            state.setDroneModeCode(3); // 取消返航后切回空中悬停（手动飞行）
+        }
         log.info("取消返航: flightId={}", currentFlightId);
         return Map.of("result", 0);
     }
