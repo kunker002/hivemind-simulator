@@ -4,6 +4,15 @@
 
 ## [Unreleased]
 
+## [v1.4.12] - 2026-12-02
+
+### 新增
+- **DRC 键控模式（`drone_control`）速度积分模拟**：`DrcCommandHandler` 新增 `integrateDroneControl()` 并与 `integrateStick()` 共享机体速度积分逻辑，按 DJI Cloud API 协议约束（`x/y ∈ [-17, 17] m/s`、`h ∈ [-4, 5] m/s`、`w ∈ [-90, 90] °/s`）驱动经纬度、高度（地面下限 `>= 0m`）、航向、三轴速度与姿态倾角，自动联动手动飞行 `mode_code=3`、中断自动指令飞行及停流 600ms 回平；全机型兼容执行位置模拟（Dock2/Dock3/Pilot 首次调用保留一次 `[P-9]` 废弃接口诊断日志）
+- **监控器 DRC 控飞协议切换**：`monitor.html` 飞行控制弹窗新增 `杆量 stick` / `键控 x/y/h/w` 切换，`drone_control` 模式下按 DJI `seq` 递增规则以 5Hz 下发 `{seq, x, y, h, w}` 并支持 `Q/E` 偏航快捷键与实时通道回显
+
+### 测试
+- `ManualFlightClosureTest` 新增 3 个 `drone_control` 单元测试，覆盖速度/航向积分与限幅、地面下限、Dock1/Dock2 `[P-9]` 一次性诊断及不回包行为、在舱忽略与自动飞行接管中断
+
 ## [v1.4.11] - 2026-11-30
 
 ### 新增
