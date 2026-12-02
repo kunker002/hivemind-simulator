@@ -85,3 +85,63 @@ jobs:
           releaseName: '${{ github.ref_name }}'
           releaseDraft: false
           args: --target x86_64-pc-windows-msvc
+
+      - name: Package portable ZIP
+        id: portable
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $version = (Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
+          $stageName = "DJI-Cloud-API-Simulator_${version}_x64-portable"
+          $stageRoot = "target/portable"
+          $stageDir = Join-Path $stageRoot $stageName
+          $zipPath = "target/${stageName}.zip"
+
+          if (Test-Path $stageRoot) { Remove-Item $stageRoot -Recurse -Force }
+          if (Test-Path $zipPath) { Remove-Item $zipPath -Force }
+          New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
+
+          $releaseDir = "src-tauri/target/x86_64-pc-windows-msvc/release"
+          $exePath = Join-Path $releaseDir "dji-dock-simulator.exe"
+          if (-not (Test-Path $exePath)) {
+            throw "Tauri executable not found: $exePath"
+          }
+
+          # 组装免安装绿色版目录（与 src-tauri/src/main.rs resource_dir 资源布局一致）
+          Copy-Item $exePath (Join-Path $stageDir "dji-dock-simulator.exe")
+          Get-ChildItem -Path $releaseDir -Filter "*.dll" -File -ErrorAction SilentlyContinue | ForEach-Object {
+            Copy-Item $_.FullName (Join-Path $stageDir $_.Name)
+          }
+          Copy-Item "target/dji-dock-simulator.jar" (Join-Path $stageDir "app.jar")
+          Copy-Item "target/runtime" (Join-Path $stageDir "runtime") -Recurse
+
+          foreach ($req in @("dji-dock-simulator.exe", "app.jar", "runtime/bin/java.exe")) {
+            $check = Join-Path $stageDir $req
+            if (-not (Test-Path $check)) {
+              throw "Portable package missing required file: $check"
+            }
+          }
+
+          $absZipPath = Join-Path (Get-Location).Path $zipPath
+          if (Get-Command 7z -ErrorAction SilentlyContinue) {
+            Push-Location $stageRoot
+            try {
+              7z a -tzip -mx=7 $absZipPath $stageName
+              if ($LASTEXITCODE -ne 0) { throw "7z failed with exit code $LASTEXITCODE" }
+            } finally {
+              Pop-Location
+            }
+          } else {
+            Compress-Archive -Path $stageDir -DestinationPath $absZipPath -Force
+          }
+
+          $sizeMB = [Math]::Round((Get-Item $zipPath).Length / 1MB, 2)
+          Write-Host "Portable ZIP created: $zipPath (${sizeMB} MB)"
+          "zip_path=$zipPath" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Upload portable ZIP to Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          gh release upload "${{ github.ref_name }}" "${{ steps.portable.outputs.zip_path }}" --clobber
