@@ -4,6 +4,16 @@
 
 ## [Unreleased]
 
+## [v1.4.14] - 2026-12-02
+
+### 修复
+- **指令飞行误报航线飞行（`mode_code=5`）导致平台起飞后触发返航**：`FlightCommandSimulator` 的 `takeoff_to_point` 改为对齐 DJI Cloud API 标准流转 `4`（自动起飞，Dock 模式同步置 `dock.mode_code=4` 作业中与开舱）→ `17`（指令飞行）→ `3`（手动飞行/空中悬停）；`fly_to_point` 飞行中置 `17`、到点与 `fly_to_point_stop` 悬停置 `3`；手动接管/重新起飞自动取消残留进度任务
+- **取消返航后飞行模式残留**：`WaylineTaskSimulator.handleReturnHomeCancel()` 取消返航后将 `mode_code` 从 `9`（自动返航）切回 `3`（空中悬停）
+- **前端飞行器状态码映射错位**：修正 `monitor.html` `droneModeMap` 5–17 整体偏移 1 位的问题，并在 `index.html` 补齐 `16`（虚拟摇杆）、`17`（指令飞行）、`20`（POI环绕）标签
+
+### 测试
+- `ManualFlightClosureTest` 新增指令飞行 `4 → 17 → 3` 流转与 `return_home_cancel` 单元测试
+
 ## [v1.4.13] - 2026-12-02
 
 ### 新增
