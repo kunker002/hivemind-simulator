@@ -4,6 +4,11 @@
 
 ## [Unreleased]
 
+## [v1.4.13] - 2026-12-02
+
+### 新增
+- **Windows 免安装绿色版打包**：`.github/workflows/release.yml` 在构建 NSIS 安装包的同时，新增 `DJI-Cloud-API-Simulator_<version>_x64-portable.zip` 免安装压缩包（内含 `dji-dock-simulator.exe`、`app.jar` 与内置精简 `runtime/` JRE，解压即用）并自动上传至 GitHub Release
+
 ## [v1.4.12] - 2026-12-02
 
 ### 新增
