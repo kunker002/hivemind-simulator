@@ -847,9 +847,15 @@
             </div>
         </div>
         <div class="ctrl-section" style="margin-bottom: 0;">
-            <div class="ctrl-section-header" style="display: flex; align-items: center; justify-content: space-between;">
-                <span>手动飞行（stick_control）</span>
-                <div style="display: flex; align-items: center; gap: 10px;">
+            <div class="ctrl-section-header" style="display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px;">
+                <div style="display: flex; align-items: center; gap: 8px;">
+                    <span>手动飞行</span>
+                    <el-radio-group v-model="drcControlMode" size="small" @change="onDrcControlModeChange">
+                        <el-radio-button value="stick_control">杆量 stick</el-radio-button>
+                        <el-radio-button value="drone_control">键控 x/y/h/w</el-radio-button>
+                    </el-radio-group>
+                </div>
+                <div style="display: flex; align-items: center; gap: 8px;">
                     <el-radio-group v-model="stickScale" size="small">
                         <el-radio-button :value="0.3">低速</el-radio-button>
                         <el-radio-button :value="0.6">中速</el-radio-button>
@@ -877,11 +883,11 @@
                 </div>
             </div>
             <div v-if="!canStickControl" style="font-size: 12px; color: #94a3b8; margin-bottom: 6px;">
-                提示：需先「进入 DRC」后才可下发 stick_control 摇杆指令（在舱设备需先起飞出舱）。
+                提示：需先「进入 DRC」后才可下发 {{ drcControlMode }} 控飞指令（在舱设备需先起飞出舱）。
             </div>
             <div class="stick-pads">
                 <div class="stick-pad">
-                    <div class="stick-pad-title">水平移动（Pitch / Roll）</div>
+                    <div class="stick-pad-title">{{ drcControlMode === 'drone_control' ? '水平速度（x 前后 / y 左右）' : '水平移动（Pitch / Roll）' }}</div>
                     <div class="stick-dpad">
                         <div></div>
                         <button type="button" class="stick-btn" :class="{ active: stickHeld.pitch > 0 }" :disabled="!canStickControl"
@@ -909,7 +915,7 @@
                     </div>
                 </div>
                 <div class="stick-pad">
-                    <div class="stick-pad-title">升降与偏航（Throttle / Yaw）</div>
+                    <div class="stick-pad-title">{{ drcControlMode === 'drone_control' ? '升降与转向（h 垂直 / w 角速度）' : '升降与偏航（Throttle / Yaw）' }}</div>
                     <div class="stick-dpad">
                         <div></div>
                         <button type="button" class="stick-btn" :class="{ active: stickHeld.throttle > 0 }" :disabled="!canStickControl"
@@ -919,14 +925,14 @@
                         <div></div>
                         <button type="button" class="stick-btn" :class="{ active: stickHeld.yaw < 0 }" :disabled="!canStickControl"
                                 @pointerdown.prevent="pressStick('yaw', -1)" @pointerup="releaseStick('yaw', -1)" @pointerleave="releaseStick('yaw', -1)" @pointercancel="releaseStick('yaw', -1)">
-                            左转<small>←</small>
+                            左转<small>← / Q</small>
                         </button>
                         <button type="button" class="stick-btn" :disabled="!canStickControl" @click="sendStickNeutral">
                             回中<small>0</small>
                         </button>
                         <button type="button" class="stick-btn" :class="{ active: stickHeld.yaw > 0 }" :disabled="!canStickControl"
                                 @pointerdown.prevent="pressStick('yaw', 1)" @pointerup="releaseStick('yaw', 1)" @pointerleave="releaseStick('yaw', 1)" @pointercancel="releaseStick('yaw', 1)">
-                            右转<small>→</small>
+                            右转<small>→ / E</small>
                         </button>
                         <div></div>
                         <button type="button" class="stick-btn" :class="{ active: stickHeld.throttle < 0 }" :disabled="!canStickControl"
@@ -937,11 +943,18 @@
                     </div>
                 </div>
             </div>
-            <div class="stick-channels">
+            <div v-if="drcControlMode === 'stick_control'" class="stick-channels">
                 <span>Roll: {{ currentStickChannels.roll }}</span>
                 <span>Pitch: {{ currentStickChannels.pitch }}</span>
                 <span>Throttle: {{ currentStickChannels.throttle }}</span>
                 <span>Yaw: {{ currentStickChannels.yaw }}</span>
+            </div>
+            <div v-else class="stick-channels">
+                <span>seq: {{ droneControlSeq }}</span>
+                <span>x: {{ currentDroneControlPayload.x }} m/s</span>
+                <span>y: {{ currentDroneControlPayload.y }} m/s</span>
+                <span>h: {{ currentDroneControlPayload.h }} m/s</span>
+                <span>w: {{ currentDroneControlPayload.w }} °/s</span>
             </div>
         </div>
     </el-dialog>
@@ -2369,14 +2382,17 @@ createApp({
             }
         }
 
-        // ===== DRC 手动摇杆控飞（stick_control，5Hz 发送，支持按钮按住 + 键盘多键并发） =====
+        // ===== DRC 手动控飞（支持 stick_control 杆量与 drone_control 键控 x/y/h/w，5Hz 发送，支持按钮按住 + 键盘多键并发） =====
         const STICK_NEUTRAL = 1024;
         const STICK_MAX_OFFSET = 660;
         const canStickControl = computed(() => monitorConnected.value && !!selectedDevice.value && drcState.value === 2);
+        const drcControlMode = ref('stick_control');
         const stickScale = ref(0.6);
         const stickKeyboardEnabled = ref(true);
         const stickHeld = reactive({ roll: 0, pitch: 0, throttle: 0, yaw: 0 });
         const stickKeysDown = new Set();
+        const droneControlSeq = ref(0);
+        let lastDroneControlVecKey = '';
         let stickLoopTimer = null;
 
         const currentStickChannels = computed(() => {
@@ -2389,6 +2405,18 @@ createApp({
             };
         });
 
+        const currentDroneControlPayload = computed(() => {
+            const round1 = (v) => Math.round(v * 10) / 10;
+            const scale = stickScale.value;
+            const hMax = stickHeld.throttle >= 0 ? 5.0 : 4.0;
+            return {
+                x: round1(stickHeld.pitch * 10.0 * scale),
+                y: round1(stickHeld.roll * 10.0 * scale),
+                h: round1(stickHeld.throttle * hMax * scale),
+                w: round1(stickHeld.yaw * 60.0 * scale),
+            };
+        });
+
         function fmtStickNum(v, digits) {
             if (v === undefined || v === null || Number.isNaN(Number(v))) return '-';
             return Number(v).toFixed(digits);
@@ -2398,8 +2426,34 @@ createApp({
             return stickHeld.roll !== 0 || stickHeld.pitch !== 0 || stickHeld.throttle !== 0 || stickHeld.yaw !== 0;
         }
 
-        async function postStickFrame(channels) {
+        async function postControlFrame(neutral) {
             if (!canStickControl.value) return;
+            if (drcControlMode.value === 'drone_control') {
+                const vec = neutral
+                    ? { x: 0, y: 0, h: 0, w: 0 }
+                    : { ...currentDroneControlPayload.value };
+                const vecKey = `${vec.x},${vec.y},${vec.h},${vec.w}`;
+                // DJI 协议约定：x/y/h/w 参数变化时 seq 从 0 开始增长，未变化时递增
+                if (neutral || vecKey !== lastDroneControlVecKey) {
+                    droneControlSeq.value = 0;
+                    lastDroneControlVecKey = vecKey;
+                } else {
+                    droneControlSeq.value += 1;
+                }
+                await fetchJSON('/api/monitor/drc-command', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        sn: selectedDevice.value,
+                        method: 'drone_control',
+                        data: { seq: droneControlSeq.value, ...vec }
+                    })
+                });
+                return;
+            }
+            const channels = neutral
+                ? { roll: STICK_NEUTRAL, pitch: STICK_NEUTRAL, throttle: STICK_NEUTRAL, yaw: STICK_NEUTRAL }
+                : { ...currentStickChannels.value };
             await fetchJSON('/api/monitor/drc-command', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
@@ -2411,16 +2465,22 @@ createApp({
             });
         }
 
+        function onDrcControlModeChange() {
+            stopStickControl();
+            droneControlSeq.value = 0;
+            lastDroneControlVecKey = '';
+        }
+
         function ensureStickLoop() {
             if (stickLoopTimer) return;
-            postStickFrame({ ...currentStickChannels.value });
+            postControlFrame(false);
             stickLoopTimer = setInterval(() => {
                 if (!canStickControl.value || !showFlightControlDialog.value) {
                     stopStickControl();
                     return;
                 }
                 if (hasActiveStickInput()) {
-                    postStickFrame({ ...currentStickChannels.value });
+                    postControlFrame(false);
                 } else {
                     clearInterval(stickLoopTimer);
                     stickLoopTimer = null;
@@ -2454,7 +2514,7 @@ createApp({
                 stickLoopTimer = null;
             }
             if (canStickControl.value) {
-                await postStickFrame({ roll: STICK_NEUTRAL, pitch: STICK_NEUTRAL, throttle: STICK_NEUTRAL, yaw: STICK_NEUTRAL });
+                await postControlFrame(true);
             }
         }
 
@@ -2470,7 +2530,7 @@ createApp({
                 stickLoopTimer = null;
             }
             if (wasActive && canStickControl.value) {
-                postStickFrame({ roll: STICK_NEUTRAL, pitch: STICK_NEUTRAL, throttle: STICK_NEUTRAL, yaw: STICK_NEUTRAL });
+                postControlFrame(true);
             }
         }
 
@@ -2494,6 +2554,7 @@ createApp({
             KeyD: ['roll', 1], KeyA: ['roll', -1],
             ArrowUp: ['throttle', 1], ArrowDown: ['throttle', -1],
             ArrowRight: ['yaw', 1], ArrowLeft: ['yaw', -1],
+            KeyE: ['yaw', 1], KeyQ: ['yaw', -1],
         };
 
         function recomputeStickFromKeys() {
@@ -2564,7 +2625,8 @@ createApp({
             showFlightControlDialog, showPayloadControlDialog, showDebugDialog,
             liveQuality, sendLiveQuality, sendGimbalReset, sendLensChange, availableLenses,
             canTakeoff, canReturnHome, canHover, canEnterDrc, canExitDrc, droneConnected,
-            canStickControl, stickScale, stickKeyboardEnabled, stickHeld, currentStickChannels,
+            canStickControl, drcControlMode, stickScale, stickKeyboardEnabled, stickHeld,
+            currentStickChannels, currentDroneControlPayload, droneControlSeq, onDrcControlModeChange,
             fmtStickNum, pressStick, releaseStick, sendStickNeutral, stopStickControl, sendDrcAction,
             drcStateLabel, drcStateTag, canEnterDebug, canExitDebug, debugModeLabel, debugModeTag,
             currentDevice, deviceTypeName, droneTypeName,

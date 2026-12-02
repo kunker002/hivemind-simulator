@@ -33,6 +33,7 @@ import ltd.cdmi.hivemind.simulator.device.osd.Dock3OsdBuilder;
 import ltd.cdmi.hivemind.simulator.device.osd.M4DDroneOsdBuilder;
 import ltd.cdmi.hivemind.simulator.device.osd.RcPlusOsdBuilder;
 import ltd.cdmi.hivemind.simulator.diagnostic.CoverageRecorder;
+import ltd.cdmi.hivemind.simulator.diagnostic.DiagnosticCode;
 import ltd.cdmi.hivemind.simulator.diagnostic.DiagnosticLogRecorder;
 import ltd.cdmi.hivemind.simulator.mqtt.DockTopicSchema;
 import ltd.cdmi.hivemind.simulator.mqtt.DrcConnectionManager;
@@ -415,5 +416,124 @@ class ManualFlightClosureTest {
         assertEquals("stick_control", node.path("method").asText());
         assertEquals(seq, node.path("seq").asInt());
         assertEquals(1420, node.path("data").path("pitch").asInt());
+    }
+
+    @DisplayName("drone_control 键控积分：首帧推进、5Hz 连续积分、航向投影、限幅与地面下限保护")
+    @Test
+    void droneControlIntegratesVelocityHeadingClampsAndFloor() {
+        DeviceState state = flyingState();
+        state.setDroneHeight(10.0);
+        state.setDroneElevation(510.0);
+        state.setAttitudeYaw(0.0);
+        double initLat = state.getDroneLatitude();
+        double initLng = state.getDroneLongitude();
+        DrcCommandHandler handler = createHandler(state, runtimeConfig(), null);
+
+        // 1. 首帧非零输入（x=5m/s 向北，h=2m/s 上升）默认按 0.2s 推进（兼容单次点按）
+        handler.integrateDroneControl(SECOND_NANOS, 0, 5.0, 0.0, 2.0, 0.0);
+        assertTrue(state.getDroneLatitude() > initLat, "首帧前进应向北移动");
+        assertEquals(initLng, state.getDroneLongitude(), 1e-9, "heading=0 仅前进不应产生经度偏移");
+        assertEquals(10.4, state.getDroneHeight(), 1e-6, "首帧 0.2s * 2m/s 应上升 0.4m");
+        assertEquals(5.0, state.getSpeedX(), 1e-6);
+        assertEquals(0.0, state.getSpeedY(), 1e-6);
+        assertEquals(5.0, state.getHorizontalSpeed(), 1e-6);
+        assertEquals(2.0, state.getVerticalSpeed(), 1e-6);
+        assertEquals(3, state.getDroneModeCode(), "键控飞行应进入手动飞行模式 mode_code=3");
+
+        // 2. 连续 5Hz（200ms）：顺时针旋转 90°/s（w=120 超限被钳位到 90°/s → 0.2s 转 18°）+ 向右 y=20 超限被钳位到 17m/s
+        handler.integrateDroneControl(SECOND_NANOS + 200_000_000L, 1, 0.0, 20.0, 0.0, 120.0);
+        assertEquals(18.0, state.getAttitudeYaw(), 1e-6, "w 应被钳位至 90°/s，0.2s 后航向 18°");
+        assertEquals(17.0, state.getHorizontalSpeed(), 1e-6, "y 应被钳位至 17m/s");
+        assertTrue(state.getDroneLongitude() > initLng, "向右移动应向东偏移");
+
+        // 3. 地面下限保护：高度 0.5m 时以 h=-10（钳位 -4m/s）下降 0.5s，不得钻入地下
+        state.setDroneHeight(0.5);
+        state.setDroneElevation(500.5);
+        handler.integrateDroneControl(SECOND_NANOS + 700_000_000L, 0, 0.0, 0.0, -10.0, 0.0);
+        assertEquals(0.0, state.getDroneHeight(), 1e-9, "drone_control 下降不得低于 0m");
+        assertEquals(500.0, state.getDroneElevation(), 1e-6);
+        assertEquals(0.0, state.getVerticalSpeed(), 1e-9, "触地后垂直速度应归零");
+
+        // 4. 全零悬停帧立即回平姿态与速度
+        handler.integrateDroneControl(SECOND_NANOS + 900_000_000L, 0, 0.0, 0.0, 0.0, 0.0);
+        assertEquals(0.0, state.getAttitudePitch(), 1e-9);
+        assertEquals(0.0, state.getAttitudeRoll(), 1e-9);
+        assertEquals(0.0, state.getHorizontalSpeed(), 1e-9);
+        drcHandlerDestroySafe(handler);
+    }
+
+    @DisplayName("drone_control 协议入口：Dock2 兼容驱动位置并仅记录一次 P-9，Dock1 不记 P-9，均不回包")
+    @Test
+    void droneControlWorksOnDock1AndDock2WithOneTimeDeprecationDiagnostic() throws Exception {
+        // Dock2：兼容驱动位置 + 仅记录一次 P-9 + 成功不回包
+        MqttClientManager mqtt2 = mock(MqttClientManager.class);
+        DiagnosticLogRecorder diag2 = mock(DiagnosticLogRecorder.class);
+        DeviceState state2 = flyingState();
+        double initLat2 = state2.getDroneLatitude();
+        RuntimeConfig rc2 = runtimeConfig();
+        rc2.setDockType(DockModel.DOCK2);
+        DockTopicSchema schema = new DockTopicSchema();
+        DrcCommandHandler handler2 = new DrcCommandHandler(
+                testProps(), mqtt2, new ObjectMapper(), state2, diag2,
+                mock(CoverageRecorder.class), rc2, schema,
+                new AiSimulator(mqtt2, rc2, schema), mock(DrcConnectionManager.class));
+        handler2.init();
+
+        Method handleDrcCommand = DrcCommandHandler.class.getDeclaredMethod("handleDrcCommand", String.class, String.class);
+        handleDrcCommand.setAccessible(true);
+        String msg0 = "{\"method\":\"drone_control\",\"data\":{\"seq\":0,\"x\":6.0,\"y\":0.0,\"h\":1.0,\"w\":0.0}}";
+        String msg1 = "{\"method\":\"drone_control\",\"data\":{\"seq\":1,\"x\":6.0,\"y\":0.0,\"h\":1.0,\"w\":0.0}}";
+        handleDrcCommand.invoke(handler2, "thing/product/dock-sn/drc/down", msg0);
+        handleDrcCommand.invoke(handler2, "thing/product/dock-sn/drc/down", msg1);
+
+        assertTrue(state2.getDroneLatitude() > initLat2, "Dock2 收到 drone_control 也应兼容驱动位置");
+        verify(diag2, times(1)).record(eq(DiagnosticCode.PLATFORM_DEPRECATED_API_CALLED), eq("drone_control"), anyString());
+        verify(mqtt2, never()).publishJson(contains("/drc/up"), any());
+        handler2.destroy();
+
+        // Dock1：驱动位置且不记录 P-9
+        MqttClientManager mqtt1 = mock(MqttClientManager.class);
+        DiagnosticLogRecorder diag1 = mock(DiagnosticLogRecorder.class);
+        DeviceState state1 = flyingState();
+        double initLat1 = state1.getDroneLatitude();
+        RuntimeConfig rc1 = runtimeConfig();
+        rc1.setDockType(DockModel.DOCK1);
+        DrcCommandHandler handler1 = new DrcCommandHandler(
+                testProps(), mqtt1, new ObjectMapper(), state1, diag1,
+                mock(CoverageRecorder.class), rc1, schema,
+                new AiSimulator(mqtt1, rc1, schema), mock(DrcConnectionManager.class));
+        handler1.init();
+
+        handleDrcCommand.invoke(handler1, "thing/product/dock-sn/drc/down", msg0);
+        assertTrue(state1.getDroneLatitude() > initLat1, "Dock1 收到 drone_control 应正常驱动位置");
+        verify(diag1, never()).record(eq(DiagnosticCode.PLATFORM_DEPRECATED_API_CALLED), anyString(), anyString());
+        verify(mqtt1, never()).publishJson(contains("/drc/up"), any());
+        handler1.destroy();
+    }
+
+    @DisplayName("drone_control 在舱忽略且在空中操控时中断自动指令飞行")
+    @Test
+    void droneControlRespectsInDockAndInterruptsAutoFlight() {
+        FlightCommandSimulator flightSim = mock(FlightCommandSimulator.class);
+        DeviceState state = flyingState();
+        state.setDroneInDock(true);
+        double initLat = state.getDroneLatitude();
+        DrcCommandHandler handler = createHandler(state, runtimeConfig(), flightSim);
+
+        // 在舱忽略
+        handler.integrateDroneControl(SECOND_NANOS, 0, 5.0, 0.0, 2.0, 10.0);
+        assertEquals(initLat, state.getDroneLatitude(), 1e-9, "在舱时 drone_control 不应移动");
+        verify(flightSim, never()).interruptForManualTakeover();
+
+        // 出舱后主动键控应中断正在进行的 flyto/一键起飞
+        state.setDroneInDock(false);
+        handler.integrateDroneControl(SECOND_NANOS + 200_000_000L, 0, 5.0, 0.0, 0.0, 0.0);
+        verify(flightSim, atLeastOnce()).interruptForManualTakeover();
+        assertTrue(state.getDroneLatitude() > initLat);
+        handler.destroy();
+    }
+
+    private void drcHandlerDestroySafe(DrcCommandHandler handler) {
+        handler.destroy();
     }
 }

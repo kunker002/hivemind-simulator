@@ -114,6 +114,20 @@ public class DrcCommandHandler {
     private static final double LANDING_DESCENT_SPEED_MPS = 3.0;
     private static final long LANDING_STEP_MILLIS = 500;
 
+    // ==================== DRC 键控飞行（drone_control）运动学常量 ====================
+    // 依据 DJI Cloud API drone_control 协议约束：x/y ∈ [-17, 17] m/s，h ∈ [-4, 5] m/s，w ∈ [-90, 90] °/s
+    // （注：DJI 文档 w 约束为 [-90, 90] 但单位误标 rad/s，实机与官方 Demo 均为 °/s）
+    /** drone_control 最大水平速度（米/秒）：x（前后）、y（左右） */
+    private static final double DRONE_CONTROL_MAX_HORIZONTAL_SPEED_MPS = 17.0;
+    /** drone_control 最大上升速度（米/秒）：h 上限 */
+    private static final double DRONE_CONTROL_MAX_ASCENT_SPEED_MPS = 5.0;
+    /** drone_control 最大下降速度（米/秒）：h 下限 */
+    private static final double DRONE_CONTROL_MAX_DESCENT_SPEED_MPS = -4.0;
+    /** drone_control 最大偏航角速度（度/秒）：w（顺时针为正，逆时针为负） */
+    private static final double DRONE_CONTROL_MAX_YAW_RATE_DEG_S = 90.0;
+    /** drone_control 首帧默认积分步长（秒）：兼容单次按键点按或低频（如 1Hz）下发 */
+    private static final double DRONE_CONTROL_INITIAL_DT_SECONDS = 0.2;
+
     private final SimulatorProperties props;
     private final MqttClientManager mqtt;
     private final ObjectMapper objectMapper;
@@ -134,9 +148,13 @@ public class DrcCommandHandler {
 
     /** 上一条 stick_control 的时间戳（纳秒），0 表示尚未建立积分时间基准 */
     private volatile long lastStickNanos;
+    /** 上一条 drone_control 的时间戳（纳秒），0 表示首帧或已停流回平 */
+    private volatile long lastDroneControlNanos;
     /** M-2 诊断日志只记录一次（杆量符号约定），避免 5-10Hz 高频刷日志 */
     private volatile boolean stickDirectionLogged;
-    /** 杆量停流回平定时任务 */
+    /** P-9 废弃接口诊断日志只记录一次（Dock2/Dock3/Pilot 调用 drone_control 时避免 5-10Hz 刷屏） */
+    private volatile boolean droneControlDeprecatedLogged;
+    /** 杆量/键控停流回平定时任务 */
     private volatile ScheduledFuture<?> stickIdleFuture;
     /** 降落插值定时任务（drc_force_landing / drc_emergency_landing / 本地手动降落） */
     private volatile ScheduledFuture<?> landingFuture;
@@ -479,21 +497,23 @@ public class DrcCommandHandler {
             return null;  // 无回包机制
         });
 
-        // drone_control：DRC-飞行控制（Dock1 有效，Dock2/Dock3 已废弃）
+        // drone_control：DRC-飞行控制（键控模式，x/y/h/w 速度与角速度控制）
+        // Dock1 为主接口；Dock2/Dock3/Pilot 已废弃，但为兼容仍在发 drone_control 的平台，
+        // 首次调用记录 P-9 废弃提示后仍正常执行位置/高度/航向积分。
         registerHandler(DrcMethod.DRONE_CONTROL.methodName(), data -> {
-            if (runtimeConfig.getDockType() == DockModel.DOCK1) {
-                int seq = data.path("seq").asInt();
-                double x = data.path("x").asDouble();
-                double y = data.path("y").asDouble();
-                double h = data.path("h").asDouble();
-                double w = data.path("w").asDouble();
-                log.info("DRC 飞行控制: seq={}, x={}, y={}, h={}, w={}", seq, x, y, h, w);
-                return null;  // 成功不回包
+            int seq = data.path("seq").asInt(0);
+            double x = data.path("x").asDouble(0.0);
+            double y = data.path("y").asDouble(0.0);
+            double h = data.path("h").asDouble(0.0);
+            double w = data.path("w").asDouble(0.0);
+            if (runtimeConfig.getDockType() != DockModel.DOCK1 && !droneControlDeprecatedLogged) {
+                droneControlDeprecatedLogged = true;
+                log.warn("[P-9] 平台调用了废弃接口 drone_control（DRC-飞行控制），建议使用 stick_control 替代（模拟器仍兼容执行位置模拟）");
+                diagnosticRecorder.record(DiagnosticCode.PLATFORM_DEPRECATED_API_CALLED, DrcMethod.DRONE_CONTROL.methodName(),
+                        "平台调用了废弃接口 drone_control，DJI 建议使用 stick_control 替代（模拟器已兼容执行位置模拟）");
             }
-            log.warn("[P-9] 平台调用了废弃接口 drone_control（DRC-飞行控制），建议使用 stick_control 替代");
-            diagnosticRecorder.record(DiagnosticCode.PLATFORM_DEPRECATED_API_CALLED, DrcMethod.DRONE_CONTROL.methodName(),
-                    "平台调用了废弃接口 drone_control，DJI 建议使用 stick_control 替代");
-            return null;  // 废弃接口，不回包
+            integrateDroneControl(System.nanoTime(), seq, x, y, h, w);
+            return null;  // 成功不回包
         });
 
         // heart_beat：DRC-心跳（回包回显 timestamp，seq 由 DrcMessage.reply 在顶层处理）
@@ -871,11 +891,12 @@ public class DrcCommandHandler {
     }
 
     /**
-     * 重置杆量积分基准与瞬时姿态/速度，并取消待触发的回平与降落任务。
+     * 重置杆量/键控积分基准与瞬时姿态/速度，并取消待触发的回平与降落任务。
      * <p>用于 drc_mode_exit、drone_emergency_stop、设备关机等场景，避免残留倾角/速度或下次进入产生瞬移。</p>
      */
     public synchronized void resetStickState() {
         lastStickNanos = 0;
+        lastDroneControlNanos = 0;
         ScheduledFuture<?> idle = stickIdleFuture;
         if (idle != null) {
             idle.cancel(false);
@@ -900,6 +921,7 @@ public class DrcCommandHandler {
             flightCommandSimulator.interruptForManualTakeover();
         }
         lastStickNanos = 0;
+        lastDroneControlNanos = 0;
         ScheduledFuture<?> idle = stickIdleFuture;
         if (idle != null) {
             idle.cancel(false);
@@ -959,7 +981,7 @@ public class DrcCommandHandler {
         }
     }
 
-    /** 安排杆量停流超时回平：超过 {@link #STICK_IDLE_TIMEOUT_MILLIS} 未收到新杆量则自动归零倾角与速度 */
+    /** 安排杆量/键控停流超时回平：超过 {@link #STICK_IDLE_TIMEOUT_MILLIS} 未收到新控飞帧则自动归零倾角与速度 */
     private synchronized void scheduleStickIdleReset() {
         ScheduledFuture<?> prev = stickIdleFuture;
         if (prev != null) {
@@ -974,6 +996,7 @@ public class DrcCommandHandler {
                 state.setSpeedX(0.0);
                 state.setSpeedY(0.0);
                 lastStickNanos = 0;
+                lastDroneControlNanos = 0;
             }
         }, STICK_IDLE_TIMEOUT_MILLIS, TimeUnit.MILLISECONDS);
     }
@@ -1023,27 +1046,98 @@ public class DrcCommandHandler {
         double nYaw = clampStick(yaw);
         boolean hasStickInput = nPitch != 0.0 || nRoll != 0.0 || nThrottle != 0.0 || nYaw != 0.0;
 
-        // 手动打杆接管：中断正在进行的 flyto/一键起飞插值，避免位置互踩
-        if (hasStickInput && flightCommandSimulator != null) {
+        applyVelocityStep(
+                dt,
+                STICK_MAX_HORIZONTAL_SPEED_MPS * nPitch,
+                STICK_MAX_HORIZONTAL_SPEED_MPS * nRoll,
+                STICK_MAX_VERTICAL_SPEED_MPS * nThrottle,
+                STICK_MAX_YAW_RATE_DEG_S * nYaw,
+                nPitch,
+                nRoll,
+                hasStickInput);
+
+        log.debug("DRC 杆量积分: roll={}, pitch={}, throttle={}, yaw={}, dt={}s, "
+                        + "lat={}, lng={}, height={}, heading={}, vH={}, vZ={}",
+                roll, pitch, throttle, yaw, dt,
+                state.getDroneLatitude(), state.getDroneLongitude(),
+                state.getDroneHeight(), state.getAttitudeYaw(),
+                state.getHorizontalSpeed(), state.getVerticalSpeed());
+    }
+
+    /**
+     * drone_control 键控速度积分：按机体速度/角速度（x/y/h/w）推进无人机位置/高度/偏航/姿态。
+     * <p>DJI Cloud API 协议约定：
+     * <ul>
+     *   <li>{@code x}：前后方向速度（m/s，[-17, 17]，正=前进，负=后退）</li>
+     *   <li>{@code y}：左右方向速度（m/s，[-17, 17]，正=右移，负=左移）</li>
+     *   <li>{@code h}：上下方向速度（m/s，[-4, 5]，正=上升，负=下降）</li>
+     *   <li>{@code w}：机身偏航角速度（°/s，[-90, 90]，正=顺时针，负=逆时针）</li>
+     * </ul>
+     * 首帧有非零速度时采用 {@link #DRONE_CONTROL_INITIAL_DT_SECONDS}（0.2s）推进，
+     * 保证单次点按按键或 1Hz 低频平台下发也可正常驱动位置；5-10Hz 连续流按真实帧间隔精确积分。</p>
+     *
+     * @param nowNanos 当前时间戳（纳秒），测试可注入确定性时间
+     */
+    void integrateDroneControl(long nowNanos, int seq, double x, double y, double h, double w) {
+        if (state.isDroneInDock() || landingActive) {
+            return;
+        }
+
+        double vx = clampRange(x, -DRONE_CONTROL_MAX_HORIZONTAL_SPEED_MPS, DRONE_CONTROL_MAX_HORIZONTAL_SPEED_MPS);
+        double vy = clampRange(y, -DRONE_CONTROL_MAX_HORIZONTAL_SPEED_MPS, DRONE_CONTROL_MAX_HORIZONTAL_SPEED_MPS);
+        double vh = clampRange(h, DRONE_CONTROL_MAX_DESCENT_SPEED_MPS, DRONE_CONTROL_MAX_ASCENT_SPEED_MPS);
+        double vw = clampRange(w, -DRONE_CONTROL_MAX_YAW_RATE_DEG_S, DRONE_CONTROL_MAX_YAW_RATE_DEG_S);
+        boolean hasInput = vx != 0.0 || vy != 0.0 || vh != 0.0 || vw != 0.0;
+
+        double dt;
+        if (lastDroneControlNanos == 0) {
+            dt = hasInput ? DRONE_CONTROL_INITIAL_DT_SECONDS : 0.0;
+        } else {
+            dt = Math.min((nowNanos - lastDroneControlNanos) / 1_000_000_000.0, STICK_MAX_DT_SECONDS);
+            if (dt < 0) {
+                dt = 0.0;  // 时钟回退保护
+            }
+        }
+        lastDroneControlNanos = nowNanos;
+
+        double pitchNorm = clampRange(vx / STICK_MAX_HORIZONTAL_SPEED_MPS, -1.0, 1.0);
+        double rollNorm = clampRange(vy / STICK_MAX_HORIZONTAL_SPEED_MPS, -1.0, 1.0);
+
+        applyVelocityStep(dt, vx, vy, vh, vw, pitchNorm, rollNorm, hasInput);
+
+        log.debug("DRC 键控积分: seq={}, x={}, y={}, h={}, w={}, dt={}s, "
+                        + "lat={}, lng={}, height={}, heading={}, vH={}, vZ={}",
+                seq, vx, vy, vh, vw, dt,
+                state.getDroneLatitude(), state.getDroneLongitude(),
+                state.getDroneHeight(), state.getAttitudeYaw(),
+                state.getHorizontalSpeed(), state.getVerticalSpeed());
+    }
+
+    /**
+     * 统一机体速度积分步（stick_control 与 drone_control 共用）：
+     * 中断自动飞行、推进航向/经纬度/高度（含地面 0m 下限）、同步三轴速度与倾角、联动手动模式与停流回平。
+     */
+    private void applyVelocityStep(double dt, double vForward, double vRight, double vVertical,
+                                   double yawRateDegPerSec, double pitchNorm, double rollNorm,
+                                   boolean hasInput) {
+        // 手动打杆/键控接管：中断正在进行的 flyto/一键起飞插值，避免位置互踩
+        if (hasInput && flightCommandSimulator != null) {
             flightCommandSimulator.interruptForManualTakeover();
         }
 
         // 偏航积分（浮点双精度归一化到 [0, 360)，避免高频轻打杆时强转 long 截断卡死）
-        double rawHeading = state.getAttitudeYaw() + STICK_MAX_YAW_RATE_DEG_S * nYaw * dt;
+        double rawHeading = state.getAttitudeYaw() + yawRateDegPerSec * dt;
         double heading = ((rawHeading % 360.0) + 360.0) % 360.0;
         state.setAttitudeYaw(heading);
 
         // 姿态倾角（瞬时映射，不积分）
-        state.setAttitudePitch(-nPitch * STICK_MAX_TILT_DEG);  // 前推杆机头下俯为负
-        state.setAttitudeRoll(nRoll * STICK_MAX_TILT_DEG);     // 右压杆右倾为正
+        state.setAttitudePitch(-pitchNorm * STICK_MAX_TILT_DEG);  // 前飞时机头下俯为负
+        state.setAttitudeRoll(rollNorm * STICK_MAX_TILT_DEG);     // 右移时机身右倾为正
 
         // 机体坐标系速度 → 东北坐标系速度（heading 0=北，顺时针增大）
         double rad = Math.toRadians(heading);
-        double vForward = STICK_MAX_HORIZONTAL_SPEED_MPS * nPitch;
-        double vRight = STICK_MAX_HORIZONTAL_SPEED_MPS * nRoll;
         double vNorth = vForward * Math.cos(rad) - vRight * Math.sin(rad);
         double vEast = vForward * Math.sin(rad) + vRight * Math.cos(rad);
-        double vVertical = STICK_MAX_VERTICAL_SPEED_MPS * nThrottle;
 
         double newHeight = state.getDroneHeight();
         if (dt > 0) {
@@ -1073,26 +1167,27 @@ public class DrcCommandHandler {
         state.setHorizontalSpeed(Math.hypot(vNorth, vEast));
         state.setVerticalSpeed(newHeight <= 0.0 && vVertical < 0.0 ? 0.0 : vVertical);
 
-        // 飞行模式联动：在空中或主动打杆时进入手动飞行（mode_code=3）
-        if (hasStickInput || newHeight > 0.0) {
+        // 飞行模式联动：在空中或主动操控时进入手动飞行（mode_code=3）
+        if (hasInput || newHeight > 0.0) {
             state.setDroneModeCode(DRONE_MODE_MANUAL);
         }
 
-        // 停流超时自动回平姿态与速度（防止平台松杆直接停发 stick_control 后倾角/速度卡住）
+        // 停流超时自动回平姿态与速度（防止平台松键/松杆停发后倾角与速度卡住）
         scheduleStickIdleReset();
-
-        log.debug("DRC 杆量积分: roll={}, pitch={}, throttle={}, yaw={}, dt={}s, "
-                        + "lat={}, lng={}, height={}, heading={}, vH={}, vZ={}",
-                roll, pitch, throttle, yaw, dt,
-                state.getDroneLatitude(), state.getDroneLongitude(),
-                state.getDroneHeight(), state.getAttitudeYaw(),
-                state.getHorizontalSpeed(), state.getVerticalSpeed());
     }
 
     /** 杆量归一化到 [-1, 1]：中值 1024 → 0，满杆 1684/364 → ±1（超界截断） */
     private double clampStick(int value) {
         double normalized = (value - STICK_NEUTRAL) / STICK_MAX_OFFSET;
-        return Math.max(-1.0, Math.min(1.0, normalized));
+        return clampRange(normalized, -1.0, 1.0);
+    }
+
+    /** 数值范围限幅（NaN 归零保护） */
+    private double clampRange(double value, double min, double max) {
+        if (Double.isNaN(value)) {
+            return 0.0;
+        }
+        return Math.max(min, Math.min(max, value));
     }
 
     /**
