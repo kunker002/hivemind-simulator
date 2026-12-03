@@ -216,14 +216,23 @@ public class WaylineTaskSimulator {
 
     @PostConstruct
     public void init() {
-        // 向 ServiceCommandHandler 注册航线命令处理器
-        commandHandler.setWaylineHandler(this::handleWaylineCommand);
-        log.info("WaylineTaskSimulator 已注册航线命令处理器");
+        // 向 ServiceCommandHandler 注册航线命令处理器（多机场虚拟实例中 commandHandler 可为 null，由实例路由直接调用）
+        if (commandHandler != null) {
+            commandHandler.setWaylineHandler(this::handleWaylineCommand);
+            log.info("WaylineTaskSimulator 已注册航线命令处理器");
+        }
     }
 
     @PreDestroy
     public void destroy() {
         scheduler.shutdownNow();
+    }
+
+    /** 停止所有进行中的航线进度与位置插值任务（关机/下线时调用） */
+    public void stopAllTasks() {
+        stopProgressTask();
+        stopInterpolation();
+        resetTaskState();
     }
 
     // ==================== 命令处理 ====================
@@ -237,7 +246,7 @@ public class WaylineTaskSimulator {
      *   <li>flight_setup_abort：仅 Dock1 支持（取消准备中的任务）</li>
      * </ul>
      */
-    private Map<String, Object> handleWaylineCommand(String method, JsonNode data, String bid) {
+    public Map<String, Object> handleWaylineCommand(String method, JsonNode data, String bid) {
         log.info("处理航线命令: method={}, flightId={}", method,
                 data != null ? data.path("flight_id").asText() : "null");
 
@@ -854,8 +863,8 @@ public class WaylineTaskSimulator {
         resetTaskState();
         log.info("任务完成: flightId={}", finishedFlightId);
 
-        // 触发媒体上传（使用 ForkJoinPool 异步执行，不阻塞 wayline-scheduler 线程池）
-        if (finishedFlightId != null) {
+        // 触发媒体上传（使用 ForkJoinPool 异步执行，不阻塞 wayline-scheduler 线程池；多机场轻量实例未注入时跳过）
+        if (finishedFlightId != null && mediaUploadSimulator != null) {
             CompletableFuture.runAsync(() -> mediaUploadSimulator.simulateMediaUpload(finishedFlightId, 3));
         }
     }

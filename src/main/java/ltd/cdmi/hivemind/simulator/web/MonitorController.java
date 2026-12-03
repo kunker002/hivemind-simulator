@@ -48,6 +48,7 @@ public class MonitorController {
     private final ObjectMapper objectMapper;
     private final DiagnosticLogRecorder diagnosticRecorder;
     private final LiveStreamSimulator liveStreamSimulator;
+    private volatile ltd.cdmi.hivemind.simulator.multidock.MultiDockManager multiDockManager;
 
     public MonitorController(MonitorService monitorService,
                              DockOnlineService dockOnlineService,
@@ -63,6 +64,11 @@ public class MonitorController {
         this.objectMapper = objectMapper;
         this.diagnosticRecorder = diagnosticRecorder;
         this.liveStreamSimulator = liveStreamSimulator;
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setMultiDockManager(ltd.cdmi.hivemind.simulator.multidock.MultiDockManager multiDockManager) {
+        this.multiDockManager = multiDockManager;
     }
 
     /** 连接到第三方平台 MQTT */
@@ -81,6 +87,9 @@ public class MonitorController {
                 pilotOnlineService.resendTopo();
             } else {
                 dockOnlineService.resendTopo();
+            }
+            if (multiDockManager != null) {
+                multiDockManager.resendAllTopo();
             }
         }
         Map<String, Object> result = new LinkedHashMap<>();

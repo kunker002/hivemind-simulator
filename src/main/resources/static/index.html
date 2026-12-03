@@ -6,6 +6,7 @@
     <title>DJI Dock 机场模拟器</title>
     <link rel="icon" type="image/svg+xml" href="/favicon.svg">
     <link rel="stylesheet" href="/vendor/element-plus/index.css">
+    <link rel="stylesheet" href="/vendor/leaflet/leaflet.css">
     <style>
         /* ========================================
          * DJI Dock 模拟器控制台 - 专业工业控制台配色
@@ -531,6 +532,298 @@
             border-radius: 4px;
         }
 
+        /* ===== 顶部单机/多机场视图切换器 ===== */
+        .view-switcher {
+            display: inline-flex;
+            background: rgba(15, 23, 42, 0.55);
+            border: 1px solid rgba(148, 163, 184, 0.24);
+            border-radius: 6px;
+            padding: 2px;
+            gap: 2px;
+        }
+        .view-switch-btn {
+            border: none;
+            background: transparent;
+            color: #cbd5e1;
+            font-size: 12px;
+            font-weight: 600;
+            padding: 4px 12px;
+            border-radius: 4px;
+            cursor: pointer;
+            transition: all 0.15s ease;
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            white-space: nowrap;
+        }
+        .view-switch-btn:hover { color: #ffffff; background: rgba(255, 255, 255, 0.08); }
+        .view-switch-btn.active {
+            background: #0ea5e9;
+            color: #ffffff;
+            box-shadow: 0 1px 3px rgba(14, 165, 233, 0.35);
+        }
+        .view-switch-badge {
+            background: rgba(15, 23, 42, 0.35);
+            color: #f8fafc;
+            border-radius: 10px;
+            padding: 0 6px;
+            font-size: 11px;
+            line-height: 16px;
+            font-family: var(--font-mono);
+        }
+        .hms-custom-div-icon { background: transparent !important; border: none !important; }
+
+        /* ===== 多机场集群模拟工作区 ===== */
+        .multi-dock-workspace {
+            flex: 1;
+            display: flex;
+            flex-direction: column;
+            overflow: hidden;
+            background: var(--bg-base);
+        }
+        .multi-toolbar {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            flex-wrap: wrap;
+            gap: 10px;
+            padding: 8px 16px;
+            background: #ffffff;
+            border-bottom: 1px solid var(--border-light);
+            box-shadow: var(--shadow-sm);
+            flex-shrink: 0;
+        }
+        .multi-toolbar-group {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            flex-wrap: wrap;
+        }
+        .multi-stat-chip {
+            display: inline-flex;
+            align-items: baseline;
+            gap: 6px;
+            padding: 3px 10px;
+            border-radius: 5px;
+            background: #f8fafc;
+            border: 1px solid #e2e8f0;
+            font-size: 12px;
+        }
+        .multi-stat-chip.online { background: #ecfdf5; border-color: #a7f3d0; }
+        .multi-stat-chip.online .multi-stat-num { color: #059669; }
+        .multi-stat-chip.flying { background: #fffbeb; border-color: #fde68a; }
+        .multi-stat-chip.flying .multi-stat-num { color: #d97706; }
+        .multi-stat-label { color: #64748b; }
+        .multi-stat-num { font-weight: 700; font-family: var(--font-mono); color: #0f172a; font-size: 13px; }
+        .multi-divider { width: 1px; height: 20px; background: #e2e8f0; margin: 0 2px; }
+        .multi-broker-badge {
+            font-size: 12px;
+            font-family: var(--font-mono);
+            color: #334155;
+            background: #f1f5f9;
+            border: 1px solid #cbd5e1;
+            border-radius: 5px;
+            padding: 3px 9px;
+            cursor: pointer;
+            transition: border-color 0.15s;
+        }
+        .multi-broker-badge:hover { border-color: #0ea5e9; color: #0284c7; }
+        .multi-rapid-box {
+            display: inline-flex;
+            align-items: center;
+            gap: 4px;
+            padding: 2px 4px;
+            border-radius: 6px;
+            border: 1px solid #e2e8f0;
+            background: #f8fafc;
+        }
+        .multi-rapid-box.active { border-color: #f59e0b; background: #fffbeb; }
+
+        .multi-body {
+            flex: 1;
+            display: flex;
+            overflow: hidden;
+            padding: 12px;
+            gap: 12px;
+        }
+        .multi-sidebar {
+            width: 390px;
+            flex-shrink: 0;
+            background: #ffffff;
+            border: 1px solid var(--border-light);
+            border-radius: var(--radius-lg);
+            box-shadow: var(--shadow-sm);
+            display: flex;
+            flex-direction: column;
+            overflow: hidden;
+        }
+        .multi-sidebar-header {
+            padding: 10px 12px;
+            border-bottom: 1px solid #f1f5f9;
+            display: flex;
+            flex-direction: column;
+            gap: 8px;
+            background: #f8fafc;
+        }
+        .multi-dock-list {
+            flex: 1;
+            overflow-y: auto;
+            padding: 10px;
+            display: flex;
+            flex-direction: column;
+            gap: 8px;
+        }
+        .multi-empty {
+            padding: 36px 18px;
+            text-align: center;
+            background: #f8fafc;
+            border: 1px dashed #cbd5e1;
+            border-radius: 8px;
+            margin-top: 12px;
+        }
+        .multi-dock-card {
+            border: 1px solid #e2e8f0;
+            border-radius: 7px;
+            padding: 10px 11px;
+            background: #ffffff;
+            cursor: pointer;
+            transition: border-color 0.15s, box-shadow 0.15s, background-color 0.15s;
+        }
+        .multi-dock-card:hover {
+            border-color: #94a3b8;
+            box-shadow: 0 2px 6px rgba(15, 23, 42, 0.05);
+        }
+        .multi-dock-card.selected {
+            border-color: #0ea5e9;
+            background: #f0f9ff;
+            box-shadow: 0 0 0 1px rgba(14, 165, 233, 0.25);
+        }
+        .multi-card-top {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            gap: 6px;
+            margin-bottom: 6px;
+        }
+        .multi-dock-name {
+            font-weight: 600;
+            font-size: 13px;
+            color: #0f172a;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+        }
+        .multi-dot {
+            width: 8px;
+            height: 8px;
+            border-radius: 50%;
+            flex-shrink: 0;
+        }
+        .multi-dot.online { background: #10b981; box-shadow: 0 0 5px rgba(16, 185, 129, 0.55); }
+        .multi-dot.flying { background: #f59e0b; box-shadow: 0 0 6px rgba(245, 158, 11, 0.65); }
+        .multi-dot.offline { background: #94a3b8; }
+        .multi-card-meta {
+            font-size: 11.5px;
+            color: #475569;
+            display: flex;
+            flex-direction: column;
+            gap: 2px;
+            margin-bottom: 8px;
+        }
+        .multi-sn-row, .multi-coord-row {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            gap: 8px;
+        }
+        .multi-sn-row code {
+            font-family: var(--font-mono);
+            font-size: 11px;
+            color: #334155;
+            background: rgba(241, 245, 249, 0.9);
+            padding: 0 4px;
+            border-radius: 3px;
+            cursor: copy;
+        }
+        .multi-coord-row {
+            font-family: var(--font-mono);
+            color: #64748b;
+            font-size: 11px;
+        }
+        .multi-error-tip {
+            margin-top: 3px;
+            padding: 3px 6px;
+            border-radius: 4px;
+            background: #fef2f2;
+            color: #dc2626;
+            font-size: 11px;
+        }
+        .multi-card-actions {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 4px;
+            padding-top: 6px;
+            border-top: 1px dashed #e2e8f0;
+        }
+        .multi-card-actions .el-button + .el-button { margin-left: 0; }
+
+        .multi-map-wrap {
+            flex: 1;
+            position: relative;
+            border: 1px solid var(--border-light);
+            border-radius: var(--radius-lg);
+            overflow: hidden;
+            background: #e2e8f0;
+            box-shadow: var(--shadow-sm);
+        }
+        .multi-map-canvas { width: 100%; height: 100%; z-index: 1; }
+        .multi-map-overlay {
+            position: absolute;
+            z-index: 500;
+            background: rgba(255, 255, 255, 0.95);
+            backdrop-filter: blur(4px);
+            border: 1px solid #cbd5e1;
+            border-radius: 6px;
+            padding: 5px 8px;
+            box-shadow: 0 2px 10px rgba(15, 23, 42, 0.12);
+            display: flex;
+            align-items: center;
+            gap: 6px;
+        }
+        .multi-map-overlay.top-left { top: 12px; left: 12px; }
+        .multi-map-overlay.top-right { top: 12px; right: 12px; }
+        .multi-map-overlay.bottom-left {
+            bottom: 12px;
+            left: 12px;
+            font-family: var(--font-mono);
+            font-size: 11.5px;
+            color: #334155;
+            padding: 4px 10px;
+        }
+        .multi-pick-banner {
+            position: absolute;
+            top: 56px;
+            left: 50%;
+            transform: translateX(-50%);
+            z-index: 550;
+            background: rgba(15, 23, 42, 0.92);
+            color: #f8fafc;
+            padding: 7px 14px;
+            border-radius: 6px;
+            font-size: 12.5px;
+            font-weight: 500;
+            display: flex;
+            align-items: center;
+            gap: 10px;
+            box-shadow: 0 4px 14px rgba(15, 23, 42, 0.28);
+            white-space: nowrap;
+        }
+
+        @media (max-width: 1024px) {
+            .multi-body { flex-direction: column; }
+            .multi-sidebar { width: 100%; height: 42%; }
+        }
+
         /* v-cloak：Vue 挂载前隐藏模板，避免未样式化内容闪烁 */
         [v-cloak]{display:none}
         /* 加载占位：CSS/JS 加载期间显示，不依赖外部资源 */
@@ -549,23 +842,40 @@
     <!-- Title 栏 -->
     <div class="app-header">
         <div class="app-header-left">
-            <h1>{{ connConfig.device_mode === 'PILOT' ? 'DJI Pilot 飞行器模拟器' : 'DJI Dock 机场模拟器' }}</h1>
-            <el-tag :type="mqttConnected ? 'success' : (mqttError ? 'danger' : 'info')" size="small" :effect="mqttConnected ? 'light' : 'plain'" :class="{'mqtt-blink': connecting}">MQTT: {{ mqttConnected ? '已连接' : (connecting ? '连接中' : '未连接') }}</el-tag>
-            <el-tag :type="online ? 'success' : 'info'" size="small">{{ connConfig.device_mode === 'PILOT' ? '遥控器 ' + gatewayName : '机场 ' + gatewayName }}: {{ online ? '在线' : '离线' }}</el-tag>
-            <el-tag :type="droneTagType" size="small">飞行器 {{ droneName }}: {{ droneStatus }}</el-tag>
+            <h1>{{ activeView === 'multi' ? 'DJI Dock 多机场集群模拟' : (connConfig.device_mode === 'PILOT' ? 'DJI Pilot 飞行器模拟器' : 'DJI Dock 机场模拟器') }}</h1>
+            <div class="view-switcher">
+                <button type="button" class="view-switch-btn" :class="{ active: activeView === 'single' }" @click="activeView = 'single'">
+                    单机控制台
+                </button>
+                <button type="button" class="view-switch-btn" :class="{ active: activeView === 'multi' }" @click="activeView = 'multi'">
+                    多机场模拟
+                    <span class="view-switch-badge">{{ multiStats.online }}/{{ multiStats.total }}</span>
+                </button>
+            </div>
+            <template v-if="activeView === 'single'">
+                <el-tag :type="mqttConnected ? 'success' : (mqttError ? 'danger' : 'info')" size="small" :effect="mqttConnected ? 'light' : 'plain'" :class="{'mqtt-blink': connecting}">MQTT: {{ mqttConnected ? '已连接' : (connecting ? '连接中' : '未连接') }}</el-tag>
+                <el-tag :type="online ? 'success' : 'info'" size="small">{{ connConfig.device_mode === 'PILOT' ? '遥控器 ' + gatewayName : '机场 ' + gatewayName }}: {{ online ? '在线' : '离线' }}</el-tag>
+                <el-tag :type="droneTagType" size="small">飞行器 {{ droneName }}: {{ droneStatus }}</el-tag>
+            </template>
+            <template v-else>
+                <el-tag :type="multiStats.online > 0 ? 'success' : 'info'" size="small">集群在线: {{ multiStats.online }} 台</el-tag>
+                <el-tag v-if="multiStats.flying > 0" type="warning" size="small">空中作业: {{ multiStats.flying }} 架</el-tag>
+            </template>
         </div>
         <div class="app-header-right">
-            <el-button :type="powered ? 'danger' : 'success'" size="small" @click="powered ? doPowerOff() : doPowerOn()" :loading="connecting">{{ powered ? (connConfig.device_mode === 'PILOT' ? '遥控器关机' : '机场关机') : (connConfig.device_mode === 'PILOT' ? '遥控器开机' : '机场开机') }}</el-button>
-            <el-button size="small" @click="showDeviceInfoDialog = true">{{ connConfig.device_mode === 'PILOT' ? '遥控器属性' : '机场属性' }}</el-button>
-            <el-button type="primary" size="small" @click="showRegisterDialog = true" :disabled="!powered">注册到第三方平台</el-button>
+            <template v-if="activeView === 'single'">
+                <el-button :type="powered ? 'danger' : 'success'" size="small" @click="powered ? doPowerOff() : doPowerOn()" :loading="connecting">{{ powered ? (connConfig.device_mode === 'PILOT' ? '遥控器关机' : '机场关机') : (connConfig.device_mode === 'PILOT' ? '遥控器开机' : '机场开机') }}</el-button>
+                <el-button size="small" @click="showDeviceInfoDialog = true">{{ connConfig.device_mode === 'PILOT' ? '遥控器属性' : '机场属性' }}</el-button>
+                <el-button type="primary" size="small" @click="showRegisterDialog = true" :disabled="!powered">注册到第三方平台</el-button>
+            </template>
             <el-button size="small" @click="showDiagnosticDialog = true">诊断日志</el-button>
             <el-button size="small" @click="openCoverageDialog">覆盖率报告</el-button>
             <a href="/monitor.html" class="nav-link">调试器</a>
         </div>
     </div>
 
-    <!-- 主页面：左右布局 -->
-    <div class="main-content">
+    <!-- 单机主页面：左右布局 -->
+    <div class="main-content" v-show="activeView === 'single'">
         <!-- 左侧：指令通讯窗口 -->
         <div class="left-panel">
             <div class="panel-card">
@@ -607,6 +917,15 @@
             <pilot-panel v-else></pilot-panel>
         </div>
     </div>
+
+    <!-- 多机场集群模拟与地图选点视图 -->
+    <multi-dock-panel
+        v-show="activeView === 'multi'"
+        :active="activeView === 'multi'"
+        :amap-key="amapKey"
+        :amap-security-code="amapSecurityCode"
+        @stats-change="onMultiStatsChange">
+    </multi-dock-panel>
 
     <!-- 注册到第三方平台 弹窗 -->
     <el-dialog v-model="showRegisterDialog" title="注册到第三方平台" width="460px">
@@ -1137,6 +1456,8 @@
 
 <script src="/vendor/vue/vue.global.prod.js"></script>
 <script src="/vendor/element-plus/index.full.min.js"></script>
+<script src="/vendor/leaflet/leaflet.js"></script>
+<script src="/panels/map-utils.js"></script>
 <script src="/panels/dock-panel.js"></script>
 <script src="/panels/pilot-panel.js"></script>
 <script src="/panels/pilot-status.js"></script>
@@ -1144,11 +1465,31 @@
 <script src="/panels/pilot-cloud.js"></script>
 <script src="/panels/pilot-config.js"></script>
 <script src="/panels/pilot-jsbridge-tabs.js"></script>
+<script src="/panels/multi-dock-panel.js"></script>
 <script>
 const { createApp, ref, reactive, computed, onMounted, onUnmounted, nextTick, watch, provide, inject } = Vue;
 
 const app = createApp({
     setup() {
+        // 顶层视图：single（单机深度调试控制台） | multi（多机场集群与地图选点）
+        const activeView = ref(localStorage.getItem('hmsActiveView') || 'single');
+        const multiStats = reactive({ total: 0, online: 0, flying: 0 });
+        function onMultiStatsChange(stats) {
+            if (!stats) return;
+            multiStats.total = stats.total || 0;
+            multiStats.online = stats.online || 0;
+            multiStats.flying = stats.flying || 0;
+        }
+        watch(activeView, (v) => {
+            localStorage.setItem('hmsActiveView', v);
+            if (v === 'single' && mapMode.value === 'map') {
+                nextTick(() => {
+                    createMap();
+                    if (amapInstance) amapInstance.invalidateSize();
+                });
+            }
+        });
+
         const mqttConnected = ref(false);
         const online = ref(false);
         const state = ref({});
@@ -1170,7 +1511,7 @@ const app = createApp({
         const liveCapability = ref(null);
         const media = ref([]);
 
-        // 机场位置（用户手动输入经纬度+高度，持久化到后端配置文件）
+        // 机场位置（用户手动输入或地图选点经纬度+高度，持久化到后端配置文件）
         const locationEdit = reactive({ latitude: 30.670815, longitude: 104.071523, height: 500.0 });
         // 无人机实时位置（飞行时由后端按步骤更新，前端轮询展示）
         const dronePosition = reactive({
@@ -1179,16 +1520,17 @@ const app = createApp({
             mode_code: 0, in_dock: true, activated: false, rc_lost_action: 2, drc_state: 0, control_mode: 0
         });
         const showManualFlightDialog = ref(false); // 模拟手动飞行弹窗
-        // 高德地图：Key 存 localStorage，有效时显示地图，无效时回退手动输入
+        // 内置免 Key Leaflet 地图 + 可选高德 Key POI 搜索增强
         const amapKey = ref(localStorage.getItem('amapKey') || '');
         const amapSecurityCode = ref(localStorage.getItem('amapSecurityCode') || '');
-        const mapMode = ref('manual'); // 'map' 或 'manual'
-        const amapKeyApplied = ref(false); // 高德 Key 是否已验证通过
-        const showAmapConfigDialog = ref(false); // 高德地图配置弹窗
-        const selectingAirport = ref(false); // 机场位置选点模式
-        const addressSearch = ref(''); // 地址搜索输入
-        let amapInstance = null;
-        let amapAutoComplete = null;
+        const mapMode = ref('map'); // 默认开启免 Key 地图选点模式
+        const singleMapLayer = ref(localStorage.getItem('singleDockBaseLayer') || 'amap_vec');
+        const amapKeyApplied = ref(!!localStorage.getItem('amapKey'));
+        const showAmapConfigDialog = ref(false);
+        const selectingAirport = ref(false);
+        const addressSearch = ref('');
+        let amapInstance = null;      // 单机 Leaflet L.Map 实例
+        let singleTileLayer = null;   // 单机当前瓦片图层
         let airportMarker = null;
         let airportInfoWindow = null;
         let droneMarker = null;
@@ -1240,6 +1582,11 @@ const app = createApp({
             mqtt_address: '',
             mqtt_username: '',
             mqtt_password: '',
+        });
+        watch(() => connConfig.device_mode, () => {
+            if (activeView.value === 'single' && mapMode.value === 'map') {
+                createMap();
+            }
         });
 
         // SN 手动覆盖表单（TC-REG-032~036）：dock_sn/drone_sn 为用户输入值；
@@ -2206,6 +2553,7 @@ const app = createApp({
                 locationEdit.latitude = data.latitude;
                 locationEdit.longitude = data.longitude;
                 locationEdit.height = data.height;
+                updateAirportMarker();
             }
         }
         async function saveLocation() {
@@ -2227,7 +2575,7 @@ const app = createApp({
             }
         }
 
-        // 高德地图：保存 Key 并初始化
+        // 高德 Key（可选增强：保存后提升地址联想检索精度，无 Key 时内置底图与地名搜索同样可用）
         function saveAmapKey() {
             const key = amapKey.value.trim();
             const code = amapSecurityCode.value.trim();
@@ -2241,256 +2589,238 @@ const app = createApp({
             } else {
                 localStorage.removeItem('amapSecurityCode');
             }
+            amapKeyApplied.value = true;
             showAmapConfigDialog.value = false;
-            initAmap(key, code);
+            ElementPlus.ElMessage.success('高德搜索增强 Key 已保存');
         }
 
-        // 高德地图：清除 Key 并回退手动模式
         function clearAmapKey() {
             localStorage.removeItem('amapKey');
             localStorage.removeItem('amapSecurityCode');
             amapKey.value = '';
             amapSecurityCode.value = '';
             amapKeyApplied.value = false;
-            mapMode.value = 'manual';
-            if (amapInstance) {
-                amapInstance.destroy();
-            }
-            amapInstance = null;
-            amapAutoComplete = null;
-            airportMarker = null;
-            airportInfoWindow = null;
-            droneMarker = null;
-            dronePolyline = null;
-            droneTrail = [];
             showAmapConfigDialog.value = false;
-            ElementPlus.ElMessage.info('已清除高德 Key，切换到手动输入模式');
+            ElementPlus.ElMessage.info('已清除高德搜索增强 Key，回退内置免 Key 检索');
         }
 
-        // 模式切换处理
         function onMapModeChange(mode) {
-            if (mode === 'map' && amapKeyApplied.value && !amapInstance) {
-                // 切换到地图模式但地图未初始化
-                initAmap(amapKey.value.trim(), amapSecurityCode.value.trim());
-            } else if (mode === 'map' && amapInstance) {
-                // 切换回地图模式：容器从 display:none 恢复为可见，触发 resize 确保地图瓦片正确渲染
-                nextTick(() => amapInstance.resize());
+            if (mode === 'map') {
+                nextTick(() => {
+                    createMap();
+                    if (amapInstance) amapInstance.invalidateSize();
+                });
             }
         }
 
-        // 动态加载高德 JS API
-        function initAmap(key, securityCode) {
-            // 高德 JS API 2.0 安全密钥配置
-            if (securityCode) {
-                window._AMapSecurityConfig = { securityJsCode: securityCode };
+        function onSingleMapLayerChange(newKey) {
+            singleMapLayer.value = newKey;
+            localStorage.setItem('singleDockBaseLayer', newKey);
+            if (!amapInstance || !window.MapUtils) return;
+            const prevKey = singleTileLayer && singleTileLayer._hmsKey ? singleTileLayer._hmsKey : newKey;
+            const center = amapInstance.getCenter();
+            const [wLat, wLng] = window.MapUtils.toWgs84LatLng(center.lat, center.lng, prevKey);
+            if (singleTileLayer) {
+                amapInstance.removeLayer(singleTileLayer);
             }
-            if (window.AMap) {
-                createMap();
-                return;
-            }
-            const script = document.createElement('script');
-            script.src = `https://webapi.amap.com/maps?v=2.0&key=${key}&plugin=AMap.AutoComplete`;
-            script.onload = () => createMap();
-            script.onerror = () => {
-                amapKeyApplied.value = false;
-                mapMode.value = 'manual';
-                ElementPlus.ElMessage.error('高德 JS API 加载失败，请检查 Key 或网络');
-            };
-            document.head.appendChild(script);
+            singleTileLayer = window.MapUtils.createTileLayer(newKey);
+            singleTileLayer._hmsKey = newKey;
+            singleTileLayer.addTo(amapInstance);
+            amapInstance.setView(window.MapUtils.toDisplayLatLng(wLat, wLng, newKey), amapInstance.getZoom(), { animate: false });
+            updateAirportMarker(false);
+            updateDroneMarker();
         }
 
-        // 创建地图实例 + Marker + 轨迹线
+        function initAmap() {
+            createMap();
+        }
+
+        // 创建/挂载单机内置 Leaflet 地图实例 + 机场/飞机定制 Marker + 飞行轨迹线
         function createMap() {
-            // 先切换模式让 mapContainer div 渲染，再在 nextTick 中创建地图
-            mapMode.value = 'map';
+            if (!window.L || !window.MapUtils) return;
             nextTick(() => {
+                const container = document.getElementById('mapContainer');
+                if (!container) return;
+                if (amapInstance && amapInstance.getContainer() !== container) {
+                    amapInstance.remove();
+                    amapInstance = null;
+                    airportMarker = null;
+                    droneMarker = null;
+                    dronePolyline = null;
+                }
+                if (amapInstance) {
+                    amapInstance.invalidateSize();
+                    return;
+                }
                 try {
-                    amapInstance = new AMap.Map('mapContainer', {
-                        zoom: 16,
-                        center: [locationEdit.longitude, locationEdit.latitude]
+                    const disp = window.MapUtils.toDisplayLatLng(locationEdit.latitude, locationEdit.longitude, singleMapLayer.value);
+                    amapInstance = L.map(container, {
+                        center: disp,
+                        zoom: 15,
+                        zoomControl: false
                     });
-                    // 机场 Marker（可拖拽选点）
-                    airportMarker = new AMap.Marker({
-                        position: [locationEdit.longitude, locationEdit.latitude],
+                    L.control.zoom({ position: 'bottomright' }).addTo(amapInstance);
+                    singleTileLayer = window.MapUtils.createTileLayer(singleMapLayer.value);
+                    singleTileLayer._hmsKey = singleMapLayer.value;
+                    singleTileLayer.addTo(amapInstance);
+
+                    airportMarker = L.marker(disp, {
                         draggable: true,
-                        title: '机场位置'
+                        icon: window.MapUtils.createDockIcon({
+                            label: connConfig.device_mode === 'PILOT' ? 'Home 点' : '机场位置',
+                            online: online.value,
+                            selected: true
+                        }),
+                        zIndexOffset: 300
+                    }).addTo(amapInstance);
+
+                    airportMarker.on('drag', (ev) => {
+                        const pos = ev.target.getLatLng();
+                        const [wLat, wLng] = window.MapUtils.toWgs84LatLng(pos.lat, pos.lng, singleMapLayer.value);
+                        locationEdit.latitude = wLat;
+                        locationEdit.longitude = wLng;
                     });
-                    airportMarker.on('dragging', (e) => {
-                        locationEdit.longitude = e.lnglat.getLng();
-                        locationEdit.latitude = e.lnglat.getLat();
+                    airportMarker.on('dragend', (ev) => {
+                        const pos = ev.target.getLatLng();
+                        const [wLat, wLng] = window.MapUtils.toWgs84LatLng(pos.lat, pos.lng, singleMapLayer.value);
+                        setAirportLocation(wLng, wLat);
                     });
-                    airportMarker.on('dragend', (e) => {
-                        setAirportLocation(e.lnglat.getLng(), e.lnglat.getLat());
-                    });
-                    // 鼠标悬停显示经纬度和高度
-                    airportInfoWindow = new AMap.InfoWindow({
-                        offset: new AMap.Pixel(0, -30),
-                        closeWhenClickMap: false
-                    });
-                    airportMarker.on('mouseover', () => {
-                        updateAirportInfoWindow();
-                        airportInfoWindow.open(amapInstance, airportMarker.getPosition());
-                    });
-                    airportMarker.on('mouseout', () => {
-                        airportInfoWindow.close();
-                    });
-                    amapInstance.add(airportMarker);
-                    // 无人机 Marker（初始隐藏，激活后显示）
-                    droneMarker = new AMap.Marker({
-                        position: [locationEdit.longitude, locationEdit.latitude],
-                        title: '无人机'
-                    });
-                    amapInstance.add(droneMarker);
-                    droneMarker.hide();
-                    // 轨迹线
+                    airportMarker.bindTooltip(() => getAirportTooltipHtml(), { direction: 'top', offset: [0, -40] });
+
                     droneTrail = [];
-                    dronePolyline = new AMap.Polyline({
-                        path: [],
-                        strokeColor: '#FF0000',
-                        strokeWeight: 3,
-                        strokeOpacity: 0.8
-                    });
-                    amapInstance.add(dronePolyline);
-                    // 创建复用的 AutoComplete 实例（供 el-autocomplete 的 fetch-suggestions 回调使用）
-                    amapAutoComplete = new AMap.AutoComplete({ city: '全国' });
-                    amapKeyApplied.value = true;
-                    ElementPlus.ElMessage.success('高德地图已加载');
-                } catch(e) {
-                    console.error('高德地图初始化失败:', e);
-                    amapKeyApplied.value = false;
-                    mapMode.value = 'manual';
-                    ElementPlus.ElMessage.error('高德地图初始化失败，请检查 Key 是否正确');
+                    dronePolyline = L.polyline([], { color: '#ef4444', weight: 3, opacity: 0.85 });
+                } catch (e) {
+                    console.error('内置地图初始化异常:', e);
                 }
             });
         }
 
-        // 设置机场位置：更新坐标、Marker，获取高程后自动保存（地图选点/拖动 Marker 共用）
+        function getAirportTooltipHtml() {
+            return `<div style="font-size:12px;line-height:1.5;">
+                <div>WGS-84 纬度: ${Number(locationEdit.latitude).toFixed(6)}</div>
+                <div>WGS-84 经度: ${Number(locationEdit.longitude).toFixed(6)}</div>
+                <div>海拔: ${Number(locationEdit.height).toFixed(1)}m</div>
+            </div>`;
+        }
+
         async function setAirportLocation(lng, lat) {
-            locationEdit.longitude = lng;
-            locationEdit.latitude = lat;
-            if (airportMarker) {
-                airportMarker.setPosition([lng, lat]);
+            locationEdit.longitude = Math.round(lng * 1000000) / 1000000;
+            locationEdit.latitude = Math.round(lat * 1000000) / 1000000;
+            if (airportMarker && window.MapUtils) {
+                airportMarker.setLatLng(window.MapUtils.toDisplayLatLng(locationEdit.latitude, locationEdit.longitude, singleMapLayer.value));
             }
-            await fetchElevation(lat, lng);
+            await fetchElevation(locationEdit.latitude, locationEdit.longitude);
             await saveLocation();
         }
 
-        // el-autocomplete 获取地址建议列表（调用 AMap.AutoComplete.search）
         function fetchAddressSuggestions(queryString, callback) {
-            if (!queryString || !queryString.trim() || !amapAutoComplete) {
+            if (!window.MapUtils) {
                 callback([]);
                 return;
             }
-            amapAutoComplete.search(queryString.trim(), (status, result) => {
-                if (status === 'complete' && result && result.tips) {
-                    const suggestions = result.tips
-                        .filter(tip => tip.location)
-                        .map(tip => ({ value: tip.name, location: tip.location }));
-                    callback(suggestions);
-                } else {
-                    callback([]);
-                }
-            });
+            window.MapUtils.searchPlaces(queryString, amapKey.value, amapSecurityCode.value)
+                .then(list => callback(list))
+                .catch(() => callback([]));
         }
 
-        // el-autocomplete 选中地址建议：仅移动地图中心到目标位置，不修改机场坐标
         function onAddressSelect(item) {
-            if (item && item.location && amapInstance) {
-                amapInstance.setZoomAndCenter(16, [item.location.lng, item.location.lat]);
+            if (item && Number.isFinite(item.lat) && Number.isFinite(item.lng) && amapInstance && window.MapUtils) {
+                const disp = window.MapUtils.toDisplayLatLng(item.lat, item.lng, singleMapLayer.value);
+                amapInstance.setView(disp, 16, { animate: true });
             }
         }
 
-        // 保存机场位置后更新地图 Marker
-        function updateAirportMarker() {
-            if (mapMode.value !== 'map' || !airportMarker) return;
-            airportMarker.setPosition([locationEdit.longitude, locationEdit.latitude]);
-            amapInstance.setCenter([locationEdit.longitude, locationEdit.latitude]);
+        function updateAirportMarker(recenter = true) {
+            if (!amapInstance || !airportMarker || !window.MapUtils) return;
+            const disp = window.MapUtils.toDisplayLatLng(locationEdit.latitude, locationEdit.longitude, singleMapLayer.value);
+            airportMarker.setLatLng(disp);
+            airportMarker.setIcon(window.MapUtils.createDockIcon({
+                label: connConfig.device_mode === 'PILOT' ? 'Home 点' : '机场位置',
+                online: online.value,
+                selected: true
+            }));
+            if (recenter) {
+                amapInstance.setView(disp, amapInstance.getZoom(), { animate: false });
+            }
         }
 
-        // 更新机场 InfoWindow 内容（经纬度+高度）
-        function updateAirportInfoWindow() {
-            if (!airportInfoWindow) return;
-            const content = `<div style="padding:4px 8px; font-size:12px; white-space:nowrap;">
-                <div>纬度: ${locationEdit.latitude.toFixed(6)}</div>
-                <div>经度: ${locationEdit.longitude.toFixed(6)}</div>
-                <div>高度: ${locationEdit.height.toFixed(1)}m</div>
-            </div>`;
-            airportInfoWindow.setContent(content);
-        }
+        function updateAirportInfoWindow() {}
 
-        // 进入机场位置选点模式
         function startSelectAirport() {
             if (mapMode.value !== 'map' || !amapInstance || selectingAirport.value) return;
             selectingAirport.value = true;
-            amapInstance.setDefaultCursor('crosshair');
-            airportMarker.setDraggable(false);
+            const el = document.getElementById('mapContainer');
+            if (el) el.style.cursor = 'crosshair';
+            if (airportMarker && airportMarker.dragging) airportMarker.dragging.disable();
             amapInstance.on('click', onMapClickSelectAirport);
         }
 
-        // 取消选点模式
         function cancelSelectAirport() {
             selectingAirport.value = false;
+            const el = document.getElementById('mapContainer');
+            if (el) el.style.cursor = '';
             if (amapInstance) {
-                amapInstance.setDefaultCursor('');
                 amapInstance.off('click', onMapClickSelectAirport);
             }
-            if (airportMarker) {
-                airportMarker.setDraggable(true);
+            if (airportMarker && airportMarker.dragging) {
+                airportMarker.dragging.enable();
             }
         }
 
-        // 地图点击选点回调
         function onMapClickSelectAirport(e) {
-            const lng = e.lnglat.getLng();
-            const lat = e.lnglat.getLat();
-            setAirportLocation(lng, lat);
+            const [wLat, wLng] = window.MapUtils.toWgs84LatLng(e.latlng.lat, e.latlng.lng, singleMapLayer.value);
+            setAirportLocation(wLng, wLat);
             cancelSelectAirport();
-            ElementPlus.ElMessage.success('已选择机场位置，正在查询海拔...');
+            ElementPlus.ElMessage.success('已选择位置，正在获取海拔...');
         }
 
-        // 查询海拔高度（Open-Meteo Elevation API，免费无需 Key）
         async function fetchElevation(lat, lng) {
-            try {
-                const resp = await fetch(`https://api.open-meteo.com/v1/elevation?latitude=${lat}&longitude=${lng}`);
-                const data = await resp.json();
-                if (data.elevation !== undefined && data.elevation !== null) {
-                    locationEdit.height = Math.round(data.elevation * 10) / 10;
-                    ElementPlus.ElMessage.success(`已获取海拔高度 ${locationEdit.height}m`);
-                } else {
-                    ElementPlus.ElMessage.warning('海拔查询无数据，请手动输入高度');
-                }
-            } catch(e) {
-                console.error('海拔查询失败:', e);
-                ElementPlus.ElMessage.warning('海拔查询失败，请手动输入高度');
+            if (!window.MapUtils) return;
+            const elev = await window.MapUtils.fetchElevation(lat, lng);
+            if (elev !== null) {
+                locationEdit.height = elev;
+                ElementPlus.ElMessage.success(`已获取海拔高度 ${locationEdit.height}m`);
+            } else {
+                ElementPlus.ElMessage.warning('海拔查询暂无返回，保留当前高度');
             }
         }
 
-        // 飞行器位置 marker：仅在飞行时显示飞行器位置（机场位置由 airportMarker 代表，用户手动设置）
         function updateDroneMarker() {
-            if (mapMode.value !== 'map' || !droneMarker) return;
-            if (!dronePosition.activated) {
-                droneMarker.hide();
-                return;
-            }
-            // 在舱时飞行器未飞行：隐藏飞行器 marker 并清空历史轨迹（TC-LOC-019）
-            if (dronePosition.in_dock) {
-                droneMarker.hide();
-                if (droneTrail.length > 0) {
+            if (mapMode.value !== 'map' || !amapInstance || !window.MapUtils) return;
+            if (!dronePosition.activated || dronePosition.in_dock) {
+                if (droneMarker) {
+                    amapInstance.removeLayer(droneMarker);
+                    droneMarker = null;
+                }
+                if (droneTrail.length > 0 && dronePolyline) {
                     droneTrail = [];
-                    dronePolyline.setMap(null);
+                    amapInstance.removeLayer(dronePolyline);
                 }
                 return;
             }
-            // 飞行中显示飞行器 marker 并记录轨迹（TC-LOC-020）
-            droneMarker.show();
-            dronePolyline.setMap(amapInstance);
-            const pos = [dronePosition.longitude, dronePosition.latitude];
-            droneMarker.setPosition(pos);
-            // 记录轨迹（位置变化时才添加）
+            const disp = window.MapUtils.toDisplayLatLng(dronePosition.latitude, dronePosition.longitude, singleMapLayer.value);
+            const icon = window.MapUtils.createDroneIcon({
+                label: '无人机',
+                heading: dronePosition.heading,
+                height: dronePosition.height
+            });
+            if (!droneMarker) {
+                droneMarker = L.marker(disp, { icon, zIndexOffset: 800 }).addTo(amapInstance);
+            } else {
+                droneMarker.setLatLng(disp);
+                droneMarker.setIcon(icon);
+            }
             const last = droneTrail[droneTrail.length - 1];
-            if (!last || last[0] !== pos[0] || last[1] !== pos[1]) {
-                droneTrail.push(pos);
-                dronePolyline.setPath(droneTrail);
+            if (!last || Math.abs(last[0] - dronePosition.latitude) > 1e-7 || Math.abs(last[1] - dronePosition.longitude) > 1e-7) {
+                droneTrail.push([dronePosition.latitude, dronePosition.longitude]);
+                if (droneTrail.length > 300) droneTrail.shift();
+            }
+            if (dronePolyline) {
+                const dispTrail = droneTrail.map(p => window.MapUtils.toDisplayLatLng(p[0], p[1], singleMapLayer.value));
+                dronePolyline.setLatLngs(dispTrail);
+                if (!amapInstance.hasLayer(dronePolyline)) {
+                    dronePolyline.addTo(amapInstance);
+                }
             }
         }
 
@@ -2849,13 +3179,15 @@ const app = createApp({
             window.addEventListener('keydown', onManualStickKeyDown);
             window.addEventListener('keyup', onManualStickKeyUp);
             window.addEventListener('blur', stopManualStick);
-            // 高德地图：localStorage 有 Key 则自动加载
             const savedKey = localStorage.getItem('amapKey');
             const savedCode = localStorage.getItem('amapSecurityCode') || '';
             if (savedKey) {
                 amapKey.value = savedKey;
                 amapSecurityCode.value = savedCode;
-                initAmap(savedKey, savedCode);
+                amapKeyApplied.value = true;
+            }
+            if (activeView.value === 'single' && mapMode.value === 'map') {
+                createMap();
             }
         });
 
@@ -2895,14 +3227,14 @@ const app = createApp({
             diagnosticLogs, diagnosticFilter, filteredDiagnosticLogs,
             coverageHosts, coverageSelectedHost, coverageData,
             // 地图
-            amapKey, amapSecurityCode, mapMode, amapKeyApplied, selectingAirport, addressSearch,
+            amapKey, amapSecurityCode, mapMode, singleMapLayer, amapKeyApplied, selectingAirport, addressSearch,
             // 共享方法
             fetchJSON, refreshState, refreshLogs, refreshTask, refreshStreams, refreshMedia, refreshDeviceInfo, refreshConnection,
             saveConnConfig, loadConnConfig, refreshConfig,
             registerToPlatform, doRegister, doPowerOn, doPowerOff, saveState, clearLogs, downloadLogFile,
             loadLiveCapability, refreshLiveCapability, openLiveConfigDialog, saveLiveConfig, installFfmpeg,
             saveLocation, loadLocation, saveRcLostAction, triggerRcLost,
-            saveAmapKey, clearAmapKey, onMapModeChange, initAmap, createMap, setAirportLocation,
+            saveAmapKey, clearAmapKey, onMapModeChange, onSingleMapLayerChange, initAmap, createMap, setAirportLocation,
             fetchAddressSuggestions, onAddressSelect, updateAirportMarker, updateAirportInfoWindow,
             startSelectAirport, cancelSelectAirport, onMapClickSelectAirport, fetchElevation, updateDroneMarker, refreshDronePosition,
             loadDiagnosticLogs, openCoverageDialog, loadCoverageHosts, loadCoverageData, downloadCoverageReport,
@@ -2915,7 +3247,8 @@ const app = createApp({
         });
 
         // 外壳模板（标题栏/日志区/公共弹窗）需要的共享项；Dock 专属项已迁移到 dock-panel.js
-        return { mqttConnected, online, powered, mqttError, state, editState, task, streams, media, logs,
+        return { activeView, multiStats, onMultiStatsChange,
+                 mqttConnected, online, powered, mqttError, state, editState, task, streams, media, logs,
                  connConfig, connecting, deviceInfo, showRegisterDialog, licenseLocked, showDeviceInfoDialog,
                  gatewayName, droneName, droneStatus, droneTagType,
                  logFilter, autoScroll, logContainer, topicFilter, topicOptions, searchKeyword,
@@ -2941,14 +3274,14 @@ const app = createApp({
                  showManualFlightDialog, manualStickScale, manualStickKeyboardEnabled, manualStickHeld, currentManualStickChannels,
                  pressManualStick, releaseManualStick, sendManualStickNeutral, stopManualStick,
                  doManualTakeoff, doManualLand, doManualReturnDock,
-                 amapKey, amapSecurityCode, mapMode, amapKeyApplied,
-                 showAmapConfigDialog, saveAmapKey, clearAmapKey, onMapModeChange,
+                 amapKey, amapSecurityCode, mapMode, singleMapLayer, amapKeyApplied,
+                 showAmapConfigDialog, saveAmapKey, clearAmapKey, onMapModeChange, onSingleMapLayerChange,
                  selectingAirport, startSelectAirport, cancelSelectAirport,
                  addressSearch, fetchAddressSuggestions, onAddressSelect };
     }
 });
 app.use(ElementPlus);
-// 注册 Dock/Pilot 面板组件（CDN 方式，无构建链）
+// 注册 Dock/Pilot/MultiDock 面板组件（无构建链）
 registerDockPanel(app);
 registerPilotPanel(app);
 registerPilotStatusPanel(app);
@@ -2956,6 +3289,7 @@ registerPilotLivePanel(app);
 registerPilotCloudPanel(app);
 registerPilotConfigPanel(app);
 registerPilotJsbridgeTabsPanel(app);
+app.component('multi-dock-panel', window.MultiDockPanel);
 app.mount('#app');
 // Vue 挂载完成，移除加载占位
 document.getElementById('app-loading')?.remove();

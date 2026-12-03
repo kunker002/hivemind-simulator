@@ -448,6 +448,28 @@ public class FlightCommandSimulator {
                 targetLat, targetLng, targetElevation, interpHorizontalSpeed);
     }
 
+    /**
+     * 启动本地地图指点飞行插值（供多机场地图可视化直控复用）：计算目标航向角、设置飞行模式与水平速度并推进位置。
+     */
+    public void startLocalFlyTo(double targetLat, double targetLng, double targetElevation, int maxSpeedMps) {
+        interruptForManualTakeover();
+        int speed = maxSpeedMps > 0 ? maxSpeedMps : 12;
+        double dLat = targetLat - state.getDroneLatitude();
+        double dLng = (targetLng - state.getDroneLongitude()) * Math.cos(Math.toRadians(state.getDroneLatitude()));
+        if (Math.hypot(dLat, dLng) > 1e-8) {
+            double yaw = Math.toDegrees(Math.atan2(dLng, dLat));
+            if (yaw < 0) yaw += 360.0;
+            state.setAttitudeYaw(Math.round(yaw * 10.0) / 10.0);
+        }
+        state.setMaxSpeed(speed);
+        state.setHorizontalSpeed(speed);
+        state.setTargetLatitude(targetLat);
+        state.setTargetLongitude(targetLng);
+        state.setTargetHeight(targetElevation);
+        state.setDroneModeCode(DRONE_MODE_LIVE_FLIGHT);
+        startFlightInterpolation(targetLat, targetLng, targetElevation, speed);
+    }
+
     /** 停止位置插值（fly_to_point_stop 悬停当前位置 / 任务完成 / 手动接管，TC-FLY-035） */
     public void stopFlightInterpolation() {
         interpActive = false;

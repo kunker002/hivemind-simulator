@@ -26,49 +26,50 @@ function registerPilotStatusPanel(app) {
                 </el-form>
             </el-card>
 
-            <!-- 位置模拟（Pilot 版：遥控器位置=飞行器返航点 Home） -->
+            <!-- 位置模拟（Pilot 版：遥控器位置=飞行器返航点 Home，内置免 Key 地图选点） -->
             <el-card class="right-card">
                 <template #header>
                     <div style="display: flex; justify-content: space-between; align-items: center;">
-                        <div style="display: flex; align-items: center; gap: 8px;">
+                        <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap;">
                             <span>位置模拟</span>
                             <el-radio-group v-model="mapMode" size="small" @change="onMapModeChange">
-                                <el-radio-button value="map" :disabled="!amapKeyApplied">地图</el-radio-button>
+                                <el-radio-button value="map">地图</el-radio-button>
                                 <el-radio-button value="manual">手动</el-radio-button>
                             </el-radio-group>
-                            <el-button size="small" text @click="showAmapConfigDialog = true">配置</el-button>
+                            <el-select v-if="mapMode === 'map'" :model-value="singleMapLayer" size="small" style="width: 78px;" @change="onSingleMapLayerChange">
+                                <el-option value="amap_vec" label="街道"></el-option>
+                                <el-option value="amap_sat" label="卫星"></el-option>
+                                <el-option value="osm" label="OSM"></el-option>
+                            </el-select>
+                            <el-button size="small" text @click="showAmapConfigDialog = true">Key增强</el-button>
                         </div>
                         <el-button v-if="mapMode === 'manual'" size="small" type="primary" @click="saveLocation">保存</el-button>
                     </div>
                 </template>
-                <!-- 地图模式（使用 v-show 而非 v-if，避免切换模式时 mapContainer DOM 被销毁导致 amapInstance 失效） -->
+                <!-- 地图模式 -->
                 <div v-show="mapMode === 'map'">
                     <!-- 地址搜索 + 选点按钮 -->
-                    <div style="display: flex; gap: 4px; margin-bottom: 4px;">
+                    <div style="display: flex; gap: 4px; margin-bottom: 6px;">
                         <el-autocomplete
                             v-model="addressSearch"
                             :fetch-suggestions="fetchAddressSuggestions"
-                            placeholder="输入地址搜索"
+                            placeholder="搜地名或输入 纬度,经度"
                             size="small"
                             clearable
                             value-key="value"
                             style="flex: 1;"
                             @select="onAddressSelect"
                         ></el-autocomplete>
-                        <el-button size="small" :type="selectingAirport ? 'warning' : 'default'" @click="startSelectAirport">
-                            {{ selectingAirport ? '点击地图' : '选点' }}
+                        <el-button size="small" :type="selectingAirport ? 'warning' : 'primary'" plain @click="startSelectAirport">
+                            {{ selectingAirport ? '点击地图选点...' : '选点' }}
                         </el-button>
                         <el-button v-if="selectingAirport" size="small" @click="cancelSelectAirport">取消</el-button>
                     </div>
                     <!-- 地图容器 -->
                     <div id="mapContainer" style="width: 100%; height: 240px; border: 1px solid #e4e7ed; border-radius: 4px;"></div>
                 </div>
-                <!-- 手动模式（v-show 配合地图模式 v-show，二者共用 mapContainer DOM，避免 amapInstance 失效） -->
+                <!-- 手动模式 -->
                 <div v-show="mapMode === 'manual'">
-                    <!-- 未配置 Key 时提示 -->
-                    <div v-if="!amapKeyApplied" style="margin-bottom: 8px; padding: 8px; background: #f5f7fa; border-radius: 4px; font-size: 12px; color: #909399;">
-                        点击「配置」按钮申请并填写高德地图 Key，可切换到地图模式
-                    </div>
                     <!-- 经纬度+高度输入 -->
                     <el-form label-width="60px" size="small">
                         <el-form-item label="纬度">
