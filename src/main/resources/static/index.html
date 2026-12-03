@@ -1117,11 +1117,21 @@
     </el-dialog>
 
     <!-- 直播推流配置弹窗（运行时热加载，无需重启） -->
-    <el-dialog v-model="showLiveConfigDialog" title="直播推流配置" width="680px">
+    <el-dialog v-model="showLiveConfigDialog" title="直播推流配置" width="720px">
         <el-form label-width="110px" label-position="right">
             <el-form-item label="启用真实推流">
                 <el-switch v-model="liveConfigEdit.realPushEnabled"></el-switch>
                 <span style="margin-left: 8px; font-size: 12px; color: #909399;">关闭=仅协议模拟（默认）</span>
+            </el-form-item>
+            <el-form-item label="推流画面源">
+                <el-radio-group v-model="liveConfigEdit.sourceMode" size="small">
+                    <el-radio-button value="command">指令字幕流（黑底白字）</el-radio-button>
+                    <el-radio-button value="auto">自动（无视频时用指令流）</el-radio-button>
+                    <el-radio-button value="video">仅本地视频文件</el-radio-button>
+                </el-radio-group>
+                <div style="width: 100%; font-size: 12px; color: #909399; margin-top: 4px; line-height: 1.5;">
+                    指令字幕流无需视频文件：纯黑背景 + 白色文字，一行一行实时显示模拟器接收到的平台命令。
+                </div>
             </el-form-item>
             <el-form-item label="FFmpeg 路径">
                 <div style="display: flex; gap: 8px; width: 100%;">
@@ -1132,7 +1142,7 @@
                     </el-button>
                 </div>
             </el-form-item>
-            <el-form-item label="视频文件目录">
+            <el-form-item label="视频文件目录" v-if="liveConfigEdit.sourceMode !== 'command'">
                 <div style="display: flex; gap: 8px; width: 100%;">
                     <el-input v-model="liveConfigEdit.videoDir" placeholder="如 D:/videos（Docker 中默认 /app/videos）"></el-input>
                     <el-button type="primary" plain size="small" :loading="videoUploading"
@@ -1151,6 +1161,30 @@
                 </div>
             </el-form-item>
         </el-form>
+
+        <!-- 指令字幕流：实时画面预览 + 手动推流 -->
+        <el-divider content-position="left" style="margin: 14px 0 10px;">指令字幕流（黑底白字命令画面）</el-divider>
+        <div style="background: #0f172a; border-radius: 6px; padding: 10px; margin-bottom: 10px;">
+            <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 8px;">
+                <el-input v-model="manualPushUrl" size="small" style="flex: 1; min-width: 240px;"
+                          placeholder="手动推流地址，如 rtmp://127.0.0.1:1935/live/dock-cmd 或 WHIP http://..."></el-input>
+                <el-button v-if="!manualPushing" type="success" size="small" :loading="manualPushBusy"
+                           @click="startManualPush">开始推流</el-button>
+                <el-button v-else type="danger" size="small" :loading="manualPushBusy"
+                           @click="stopManualPush">停止推流</el-button>
+                <el-button size="small" @click="refreshCommandScreenPreview">刷新画面</el-button>
+                <el-button size="small" plain @click="appendCommandScreenTest">追加测试命令</el-button>
+                <el-button size="small" plain @click="clearCommandScreen">清空</el-button>
+            </div>
+            <div style="background: #000; border: 1px solid #334155; border-radius: 4px; overflow: hidden; text-align: center;">
+                <img :src="commandScreenPreviewUrl" alt="指令字幕流预览"
+                     style="display: block; width: 100%; max-height: 240px; object-fit: contain; background: #000;" />
+            </div>
+            <div style="display: flex; justify-content: space-between; align-items: center; margin-top: 6px; font-size: 12px; color: #94a3b8;">
+                <span>已收录下行命令：{{ commandScreenTotalCount }} 条</span>
+                <span v-if="manualPushing" style="color: #4ade80;">● 手动推流运行中（manual-command-screen）</span>
+            </div>
+        </div>
 
         <!-- 媒体上传配置 -->
         <el-divider content-position="left" style="margin: 16px 0 8px;">媒体上传</el-divider>
@@ -1557,7 +1591,12 @@ const app = createApp({
         // 覆盖率报告
         const showCoverageDialog = ref(false);
         const showLiveConfigDialog = ref(false);
-        const liveConfigEdit = ref({ realPushEnabled: false, ffmpegPath: 'ffmpeg', videoDir: '', mediaDir: '' });
+        const liveConfigEdit = ref({ realPushEnabled: false, sourceMode: 'auto', ffmpegPath: 'ffmpeg', videoDir: '', mediaDir: '' });
+        const manualPushUrl = ref('rtmp://127.0.0.1:1935/live/dock-cmd');
+        const manualPushing = ref(false);
+        const manualPushBusy = ref(false);
+        const commandScreenPreviewUrl = ref('/api/live/command-screen/preview?t=' + Date.now());
+        const commandScreenTotalCount = ref(0);
         const mediaDirValue = ref('');  // 当前 mediaDir（从 /api/live/capability 顶层获取，非 capability 内）
         const liveConfigSaveResult = ref(null);  // 保存后的验证结果反馈
         const installingFfmpeg = ref(false);  // FFmpeg 一键安装中状态
@@ -1873,6 +1912,7 @@ const app = createApp({
             if (liveCapability.value) {
                 liveConfigEdit.value = {
                     realPushEnabled: liveCapability.value.realPushEnabled,
+                    sourceMode: liveCapability.value.sourceMode || 'auto',
                     ffmpegPath: liveCapability.value.ffmpegPath || 'ffmpeg',
                     videoDir: liveCapability.value.videoDir || '',
                     mediaDir: mediaDirValue.value || ''
@@ -1887,6 +1927,90 @@ const app = createApp({
             } catch (e) { /* 列表加载失败不阻断弹窗 */ }
             // 加载推流记录（核对平台下发地址，TC-LIVE-023~025）
             loadPushRecords();
+            refreshCommandScreenPreview();
+        }
+
+        async function refreshCommandScreenPreview() {
+            commandScreenPreviewUrl.value = '/api/live/command-screen/preview?t=' + Date.now();
+            try {
+                const data = await fetchJSON('/api/live/command-screen/lines?limit=60');
+                if (data && data.success) {
+                    commandScreenTotalCount.value = data.totalCount || 0;
+                    const ids = data.activeVideoIds || [];
+                    manualPushing.value = ids.includes('manual-command-screen');
+                }
+            } catch (e) { /* 预览状态刷新失败不阻断 */ }
+        }
+
+        async function appendCommandScreenTest() {
+            try {
+                const data = await fetchJSON('/api/live/command-screen/test-line', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ text: 'flighttask_prepare  {"flight_id":"demo-001","task_type":0}' })
+                });
+                if (data?.success) {
+                    commandScreenTotalCount.value = data.totalCount || 0;
+                    commandScreenPreviewUrl.value = '/api/live/command-screen/preview?t=' + Date.now();
+                }
+            } catch (e) {
+                ElMessage.error('追加测试命令失败: ' + e.message);
+            }
+        }
+
+        async function clearCommandScreen() {
+            try {
+                await fetchJSON('/api/live/command-screen/clear', { method: 'POST' });
+                commandScreenPreviewUrl.value = '/api/live/command-screen/preview?t=' + Date.now();
+            } catch (e) {
+                ElMessage.error('清空命令失败: ' + e.message);
+            }
+        }
+
+        async function startManualPush() {
+            const url = (manualPushUrl.value || '').trim();
+            if (!url) {
+                ElMessage.warning('请填写推流目标地址');
+                return;
+            }
+            manualPushBusy.value = true;
+            try {
+                const data = await fetchJSON('/api/live/manual-push', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ url, videoId: 'manual-command-screen' })
+                });
+                if (data?.capability) liveCapability.value = data.capability;
+                if (data?.success) {
+                    manualPushing.value = true;
+                    liveConfigEdit.value.realPushEnabled = true;
+                    ElMessage.success('已启动黑底白字指令字幕流推流');
+                } else {
+                    ElMessage.error(data?.message || '启动推流失败');
+                }
+            } catch (e) {
+                ElMessage.error('启动推流异常: ' + e.message);
+            } finally {
+                manualPushBusy.value = false;
+            }
+        }
+
+        async function stopManualPush() {
+            manualPushBusy.value = true;
+            try {
+                const data = await fetchJSON('/api/live/manual-stop', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ videoId: 'manual-command-screen' })
+                });
+                if (data?.capability) liveCapability.value = data.capability;
+                manualPushing.value = false;
+                ElMessage.info('已停止手动指令字幕流推流');
+            } catch (e) {
+                ElMessage.error('停止推流异常: ' + e.message);
+            } finally {
+                manualPushBusy.value = false;
+            }
         }
 
         // 推流记录（含失败记录与实际推流地址，供排错）
@@ -3267,6 +3391,8 @@ const app = createApp({
                  showLiveConfigDialog, liveConfigEdit, liveConfigSaveResult, installingFfmpeg,
                  installProgress, installElapsed,
                  openLiveConfigDialog, saveLiveConfig, installFfmpeg,
+                 manualPushUrl, manualPushing, manualPushBusy, commandScreenPreviewUrl, commandScreenTotalCount,
+                 refreshCommandScreenPreview, appendCommandScreenTest, clearCommandScreen, startManualPush, stopManualPush,
                  pushRecords, loadPushRecords, urlTypeLabel, pushStatusLabel, pushStatusTag, formatPushTime,
                  videoUploading, videoUploadPercent, videoFileInput, triggerVideoUpload, onVideoFileSelected,
                  mediaUploading, mediaUploadPercent, mediaFileInput, mediaFiles, triggerMediaUpload, onMediaFileSelected,

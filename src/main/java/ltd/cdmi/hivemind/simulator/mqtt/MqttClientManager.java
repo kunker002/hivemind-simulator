@@ -24,6 +24,7 @@ import ltd.cdmi.hivemind.simulator.config.RuntimeConfig;
 import ltd.cdmi.hivemind.simulator.device.DeviceMode;
 import ltd.cdmi.hivemind.simulator.diagnostic.DiagnosticCode;
 import ltd.cdmi.hivemind.simulator.diagnostic.MessageLogStore;
+import ltd.cdmi.hivemind.simulator.media.CommandFeed;
 import org.eclipse.paho.client.mqttv3.IMqttDeliveryToken;
 import org.eclipse.paho.client.mqttv3.MqttCallbackExtended;
 import org.eclipse.paho.client.mqttv3.MqttClient;
@@ -457,6 +458,28 @@ public class MqttClientManager implements MqttCallbackExtended {
 
         // 持久化到本地文件（供前端上拉加载历史 + 下载）
         messageLogStore.append(direction, topic, method, payload, timestamp);
+
+        // 指令字幕流：收录平台下发指令（CommandFeed 内部按 topic 过滤）
+        CommandFeed feed = this.commandFeed;
+        if (feed != null) {
+            try {
+                feed.onMessage(direction, topic, payload);
+            } catch (Exception e) {
+                log.debug("CommandFeed 处理消息失败: {}", e.getMessage());
+            }
+        }
+    }
+
+    /** 指令字幕流文本源（单机场由 Spring 注入，多机场由 VirtualDockInstance 手动设置；可为 null） */
+    private volatile CommandFeed commandFeed;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setCommandFeed(CommandFeed commandFeed) {
+        this.commandFeed = commandFeed;
+    }
+
+    public CommandFeed getCommandFeed() {
+        return commandFeed;
     }
 
     /**

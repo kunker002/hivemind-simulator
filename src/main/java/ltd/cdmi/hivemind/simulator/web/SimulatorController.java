@@ -640,6 +640,10 @@ public class SimulatorController {
             String dir = (String) body.get("mediaDir");
             runtimeConfig.setMediaDir(dir != null ? dir : "");
         }
+        if (body.containsKey("sourceMode")) {
+            String mode = body.get("sourceMode") != null ? String.valueOf(body.get("sourceMode")) : null;
+            runtimeConfig.setLiveSourceMode(mode);
+        }
         // 配置变更后自动重新检测 ffmpeg 能力
         ffmpegPusher.refresh();
         // 持久化到本地文件，确保重启后恢复
@@ -725,6 +729,160 @@ public class SimulatorController {
         if (Boolean.TRUE.equals(result.get("success"))) {
             result.put("capability", ffmpegPusher.getCapability());
         }
+        return result;
+    }
+
+    /**
+     * 指令字幕流实时画面预览（PNG，黑底白字逐行显示已接收的命令）。
+     */
+    @GetMapping(value = "/live/command-screen/preview", produces = MediaType.IMAGE_PNG_VALUE)
+    public ResponseEntity<byte[]> previewCommandScreen() {
+        var feed = liveSimulator.getCommandFeed();
+        String title = runtimeConfig.getDockSn() != null && !runtimeConfig.getDockSn().isBlank()
+                ? "SN: " + runtimeConfig.getDockSn() + " | 指令字幕流"
+                : "指令字幕流";
+        var renderer = new ltd.cdmi.hivemind.simulator.media.CommandScreenRenderer(title);
+        var img = renderer.renderImage(feed != null ? feed.latest(60) : List.of(), feed != null ? feed.totalCount() : 0);
+        try (var baos = new java.io.ByteArrayOutputStream()) {
+            javax.imageio.ImageIO.write(img, "png", baos);
+            return ResponseEntity.ok()
+                    .header("Cache-Control", "no-store, no-cache, must-revalidate")
+                    .contentType(MediaType.IMAGE_PNG)
+                    .body(baos.toByteArray());
+        } catch (IOException e) {
+            log.warn("渲染指令字幕流预览 PNG 失败: {}", e.getMessage());
+            return ResponseEntity.internalServerError().build();
+        }
+    }
+
+    /**
+     * 查询当前指令字幕流已收录的命令行与活跃推流 ID。
+     */
+    @GetMapping("/live/command-screen/lines")
+    public Map<String, Object> getCommandScreenLines(@RequestParam(defaultValue = "60") int limit) {
+        var feed = liveSimulator.getCommandFeed();
+        Map<String, Object> result = new LinkedHashMap<>();
+        result.put("success", true);
+        result.put("totalCount", feed != null ? feed.totalCount() : 0L);
+        result.put("lines", feed != null ? feed.latest(Math.max(1, Math.min(limit, 200))) : List.of());
+        result.put("activeVideoIds", ffmpegPusher.getActiveVideoIds());
+        return result;
+    }
+
+    /**
+     * 向指令字幕流手动追加一条测试命令（方便未连接平台时验证黑底白字画面与推流效果）。
+     */
+    @PostMapping("/live/command-screen/test-line")
+    public Map<String, Object> appendCommandScreenTestLine(@RequestBody(required = false) Map<String, Object> body) {
+        var feed = liveSimulator.getCommandFeed();
+        Map<String, Object> result = new LinkedHashMap<>();
+        if (feed == null) {
+            result.put("success", false);
+            result.put("message", "当前未初始化指令字幕流缓冲区");
+            return result;
+        }
+        String text = body != null && body.get("text") != null ? String.valueOf(body.get("text")).trim() : "";
+        if (text.isEmpty()) {
+            text = java.time.LocalTime.now().format(java.time.format.DateTimeFormatter.ofPattern("HH:mm:ss.SSS"))
+                    + " [test] manual_command  {\"msg\":\"测试命令显示\"}";
+        } else {
+            text = java.time.LocalTime.now().format(java.time.format.DateTimeFormatter.ofPattern("HH:mm:ss.SSS"))
+                    + " [test] " + text;
+        }
+        feed.append(text);
+        result.put("success", true);
+        result.put("totalCount", feed.totalCount());
+        result.put("lines", feed.latest(60));
+        return result;
+    }
+
+    /**
+     * 清空指令字幕流当前显示的命令行。
+     */
+    @PostMapping("/live/command-screen/clear")
+    public Map<String, Object> clearCommandScreenLines() {
+        var feed = liveSimulator.getCommandFeed();
+        if (feed != null) {
+            feed.clear();
+        }
+        Map<String, Object> result = new LinkedHashMap<>();
+        result.put("success", true);
+        return result;
+    }
+
+    /**
+     * 手动启动一路“指令字幕流”（黑底白字显示接收命令）推流，无需等待平台下发 live_start_push。
+     * <p>参数：url（必填，如 rtmp://127.0.0.1:1935/live/test 或 WHIP http://...）、
+     * urlType（可选：1=RTMP, 4=WebRTC WHIP；不传时按 URL 前缀自动识别）、
+     * videoId（可选，默认 manual-command-screen）。</p>
+     */
+    @PostMapping("/live/manual-push")
+    public Map<String, Object> startManualCommandPush(@RequestBody Map<String, Object> body) {
+        Map<String, Object> result = new LinkedHashMap<>();
+        String url = body != null && body.get("url") != null ? String.valueOf(body.get("url")).trim() : "";
+        if (url.isEmpty()) {
+            result.put("success", false);
+            result.put("message", "请填写推流目标地址（如 rtmp://127.0.0.1:1935/live/test）");
+            return result;
+        }
+        String videoId = body.get("videoId") != null && !String.valueOf(body.get("videoId")).isBlank()
+                ? String.valueOf(body.get("videoId")).trim()
+                : "manual-command-screen";
+        int urlType;
+        if (body.get("urlType") instanceof Number num) {
+            urlType = num.intValue();
+        } else {
+            urlType = url.toLowerCase().startsWith("rtmp://")
+                    ? FfmpegWhipPusher.URL_TYPE_RTMP
+                    : FfmpegWhipPusher.URL_TYPE_WEBRTC;
+        }
+        if (!runtimeConfig.isLiveRealPushEnabled()) {
+            runtimeConfig.setLiveRealPushEnabled(true);
+            ffmpegPusher.refresh();
+            runtimeConfig.persistLiveConfig();
+        }
+        if (!ffmpegPusher.isPushAvailable(urlType)) {
+            String proto = urlType == FfmpegWhipPusher.URL_TYPE_RTMP ? "RTMP" : "WebRTC (WHIP)";
+            result.put("success", false);
+            result.put("message", "当前 FFmpeg 不支持 " + proto + " 推流，请先在直播推流配置中检查 FFmpeg 路径与能力");
+            result.put("capability", ffmpegPusher.getCapability());
+            return result;
+        }
+        var feed = liveSimulator.getCommandFeed();
+        if (feed == null) {
+            result.put("success", false);
+            result.put("message", "当前未初始化指令字幕流缓冲区");
+            return result;
+        }
+        String title = (runtimeConfig.getDockSn() != null && !runtimeConfig.getDockSn().isBlank()
+                ? runtimeConfig.getDockSn() + " | " : "") + videoId;
+        boolean started = ffmpegPusher.startCommandScreenPush(videoId, url, urlType, feed, title);
+        result.put("success", started);
+        result.put("videoId", videoId);
+        result.put("url", url);
+        result.put("urlType", urlType);
+        result.put("activeVideoIds", ffmpegPusher.getActiveVideoIds());
+        result.put("capability", ffmpegPusher.getCapability());
+        if (!started) {
+            result.put("message", "FFmpeg 指令字幕流推流启动失败，请检查后端日志和推流地址");
+        }
+        return result;
+    }
+
+    /**
+     * 停止手动启动的指令字幕流推流。
+     */
+    @PostMapping("/live/manual-stop")
+    public Map<String, Object> stopManualCommandPush(@RequestBody(required = false) Map<String, Object> body) {
+        String videoId = body != null && body.get("videoId") != null && !String.valueOf(body.get("videoId")).isBlank()
+                ? String.valueOf(body.get("videoId")).trim()
+                : "manual-command-screen";
+        ffmpegPusher.stopPush(videoId);
+        Map<String, Object> result = new LinkedHashMap<>();
+        result.put("success", true);
+        result.put("videoId", videoId);
+        result.put("activeVideoIds", ffmpegPusher.getActiveVideoIds());
+        result.put("capability", ffmpegPusher.getCapability());
         return result;
     }
 

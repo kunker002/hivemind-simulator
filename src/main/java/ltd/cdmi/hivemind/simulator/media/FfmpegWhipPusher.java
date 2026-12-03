@@ -321,6 +321,121 @@ public class FfmpegWhipPusher {
         }
     }
 
+    /** 指令字幕流帧率（文字画面无需高帧率，10fps 足够且 CPU 占用低） */
+    static final int COMMAND_SCREEN_FPS = 10;
+
+    /**
+     * 启动“指令字幕流”推流：黑底白字逐行显示 {@link CommandFeed} 中接收到的指令，无需视频文件。
+     * <p>Java2D 渲染 BGR24 帧 → ffmpeg stdin（rawvideo）→ libx264 → RTMP(flv) / WHIP。</p>
+     *
+     * @param videoId 推流唯一标识
+     * @param url     推流地址
+     * @param urlType 1=RTMP, 4=WebRTC(WHIP)
+     * @param feed    指令文本流
+     * @param title   画面标题（如设备 SN + video_id）
+     * @return true=启动成功
+     */
+    public boolean startCommandScreenPush(String videoId, String url, int urlType, CommandFeed feed, String title) {
+        if (!isPushAvailable(urlType)) {
+            return false;
+        }
+        if (videoId == null || videoId.isBlank() || url == null || url.isBlank() || feed == null) {
+            log.warn("启动指令字幕流参数无效: videoId={}, url={}", videoId, url);
+            return false;
+        }
+        stopPush(videoId);
+
+        String proto = urlType == URL_TYPE_RTMP ? "RTMP" : "WHIP";
+        List<String> cmd = buildCommandScreenCommand(runtimeConfig.getLiveFfmpegPath(), url, urlType);
+        log.info("启动 {} 指令字幕流推流: videoId={}, url={}", proto, videoId, url);
+        log.debug("ffmpeg 命令: {}", String.join(" ", cmd));
+        try {
+            ProcessBuilder pb = new ProcessBuilder(cmd);
+            pb.redirectErrorStream(true);
+            Process process = pb.start();
+            activeProcesses.put(videoId, process);
+
+            Thread outputThread = new Thread(() -> consumeProcessOutput(process, videoId),
+                    "ffmpeg-cmdscreen-out-" + videoId);
+            outputThread.setDaemon(true);
+            outputThread.start();
+
+            CommandScreenRenderer renderer = new CommandScreenRenderer(title);
+            Thread pump = new Thread(() -> pumpFrames(process, videoId, feed, renderer),
+                    "ffmpeg-cmdscreen-pump-" + videoId);
+            pump.setDaemon(true);
+            pump.start();
+
+            log.info("{} 指令字幕流推流进程已启动: videoId={}, pid={}", proto, videoId, process.pid());
+            return true;
+        } catch (IOException e) {
+            log.error("[S-4] 启动指令字幕流推流失败: videoId={}, error={}", videoId, e.getMessage(), e);
+            diagnosticRecorder.record(DiagnosticCode.SIMULATOR_FFMPEG_WHIP_NOT_SUPPORTED, ServiceMethod.LIVE_START_PUSH.methodName(),
+                    "启动指令字幕流推流失败: " + e.getMessage());
+            return false;
+        }
+    }
+
+    /**
+     * 构建指令字幕流 ffmpeg 命令：stdin 读取 BGR24 原始帧，H.264 baseline 低延迟编码。
+     */
+    static List<String> buildCommandScreenCommand(String ffmpegPath, String url, int urlType) {
+        int fps = COMMAND_SCREEN_FPS;
+        List<String> cmd = new ArrayList<>(List.of(
+                ffmpegPath, "-hide_banner", "-loglevel", "warning",
+                "-f", "rawvideo", "-pix_fmt", "bgr24",
+                "-s", CommandScreenRenderer.WIDTH + "x" + CommandScreenRenderer.HEIGHT,
+                "-r", String.valueOf(fps), "-i", "pipe:0",
+                "-c:v", "libx264", "-profile:v", "baseline", "-preset", "ultrafast", "-tune", "zerolatency",
+                "-pix_fmt", "yuv420p", "-bf", "0", "-g", String.valueOf(fps * 2),
+                "-b:v", "600k", "-maxrate", "800k", "-bufsize", "1200k",
+                "-an"));
+        cmd.add("-f");
+        cmd.add(urlType == URL_TYPE_RTMP ? "flv" : "whip");
+        cmd.add(url);
+        return cmd;
+    }
+
+    /**
+     * 帧泵：按固定帧率把渲染帧写入 ffmpeg stdin。指令变化或每秒时钟跳变时重绘，否则复用上一帧。
+     * 进程退出 / 写入失败 / stopPush 时结束。
+     */
+    private void pumpFrames(Process process, String videoId, CommandFeed feed, CommandScreenRenderer renderer) {
+        long intervalNanos = 1_000_000_000L / COMMAND_SCREEN_FPS;
+        long next = System.nanoTime();
+        long lastVersion = -1;
+        long lastSecond = -1;
+        byte[] frame = null;
+        try (java.io.OutputStream os = process.getOutputStream()) {
+            while (process.isAlive() && activeProcesses.get(videoId) == process) {
+                long version = feed.version();
+                long second = System.currentTimeMillis() / 1000;
+                if (frame == null || version != lastVersion || second != lastSecond) {
+                    frame = renderer.renderFrame(feed.latest(60), feed.totalCount());
+                    lastVersion = version;
+                    lastSecond = second;
+                }
+                os.write(frame);
+                os.flush();
+                next += intervalNanos;
+                long sleepNanos = next - System.nanoTime();
+                if (sleepNanos > 0) {
+                    Thread.sleep(sleepNanos / 1_000_000L, (int) (sleepNanos % 1_000_000L));
+                } else if (sleepNanos < -intervalNanos * 10) {
+                    next = System.nanoTime(); // 严重落后（如 GC 停顿）时重置节拍，避免突发补帧
+                }
+            }
+        } catch (IOException e) {
+            log.debug("[ffmpeg-cmdscreen:{}] 管道写入结束: {}", videoId, e.getMessage());
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+        if (activeProcesses.get(videoId) == process && !process.isAlive()) {
+            activeProcesses.remove(videoId, process);
+            log.warn("[S-4] 指令字幕流 ffmpeg 进程已退出: videoId={}, exitCode={}", videoId, process.exitValue());
+        }
+    }
+
     /**
      * 构建 ffmpeg 推 RTMP 流的命令。
      * <p>RTMP 推流使用 flv 封装，普通预编译 ffmpeg 即支持。
@@ -553,6 +668,7 @@ public class FfmpegWhipPusher {
         cap.put("ffmpegStatus", ffmpegStatus);
         cap.put("ffmpegError", ffmpegError);
         cap.put("videoDir", runtimeConfig.getLiveVideoDir());
+        cap.put("sourceMode", runtimeConfig.getLiveSourceMode());
         cap.put("videosFound", listVideoFiles());
         cap.put("activePushCount", activeProcesses.size());
 
@@ -651,6 +767,11 @@ public class FfmpegWhipPusher {
             lim.put("action", "如需 WebRTC 直推，需安装特殊编译版 ffmpeg。若第三方平台支持 RTMP→WebRTC 转换，当前 RTMP 推流已足够");
             lim.put("afterFix", "模拟器可直推 WebRTC 视频流（无需平台转换）");
             limitations.add(lim);
+        }
+
+        // 指令字幕流（command）或自动模式（auto，无视频文件时回退指令字幕流）不依赖视频文件，跳过视频目录限制
+        if (!RuntimeConfig.LIVE_SOURCE_VIDEO.equals(runtimeConfig.getLiveSourceMode())) {
+            return limitations;
         }
 
         String videoDir = runtimeConfig.getLiveVideoDir();

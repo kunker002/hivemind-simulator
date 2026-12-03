@@ -49,8 +49,9 @@ function registerPilotLivePanel(app) {
                     <!-- 已有资源（完整时展示） -->
                     <div v-else style="font-size: 12px; color: #67c23a;">
                         ffmpeg: {{ liveCapability.ffmpegPath }} {{ liveCapability.whipSupported ? '(支持WHIP)' : '' }}<br>
-                        视频目录: {{ liveCapability.videoDir || '-' }}<br>
-                        <span v-if="liveCapability.videosFound && liveCapability.videosFound.length > 0">已有视频: {{ liveCapability.videosFound.join(', ') }}</span>
+                        画面源: {{ liveCapability.sourceMode === 'command' ? '指令字幕流（黑底白字）' : (liveCapability.sourceMode === 'video' ? '本地视频文件' : '自动（无视频时用指令字幕流）') }}<br>
+                        <span v-if="liveCapability.sourceMode !== 'command'">视频目录: {{ liveCapability.videoDir || '-' }}<br></span>
+                        <span v-if="liveCapability.sourceMode !== 'command' && liveCapability.videosFound && liveCapability.videosFound.length > 0">已有视频: {{ liveCapability.videosFound.join(', ') }}</span>
                     </div>
                 </div>
                 <!-- 活跃推流列表 -->

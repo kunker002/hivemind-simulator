@@ -72,6 +72,14 @@ public class RuntimeConfig {
     private volatile String liveVideoDir;
     /** 直播方式（JSBridge live 模块 video-publish-type）：video-on-demand/video-by-manual/video-demand-aux-manual */
     private volatile String liveVideoPublishType;
+    /**
+     * 直播推流画面源：auto=有视频文件推视频文件，否则推“指令字幕流”（黑底白字逐行显示接收到的指令）；
+     * command=始终推指令字幕流；video=仅推视频文件（旧行为）。
+     */
+    private volatile String liveSourceMode = LIVE_SOURCE_AUTO;
+    public static final String LIVE_SOURCE_AUTO = "auto";
+    public static final String LIVE_SOURCE_COMMAND = "command";
+    public static final String LIVE_SOURCE_VIDEO = "video";
 
     /** 媒体上传配置（运行时可由前端覆盖，yml 提供默认值，LiveConfigStore 持久化恢复） */
     private volatile String mediaDir;
@@ -249,6 +257,10 @@ public class RuntimeConfig {
             this.hivemindHttpToken = saved.pilotHttpToken() != null ? saved.pilotHttpToken() : this.hivemindHttpToken;
             this.hivemindWsUrl = saved.pilotWsUrl() != null ? saved.pilotWsUrl() : this.hivemindWsUrl;
             this.hivemindWsToken = saved.pilotWsToken() != null ? saved.pilotWsToken() : this.hivemindWsToken;
+        }
+        String savedSourceMode = liveConfigStore.loadSourceMode();
+        if (savedSourceMode != null) {
+            this.liveSourceMode = normalizeLiveSourceMode(savedSourceMode);
         }
 
         // 唯一 SN 模式：恢复持久化的型号与 SN，或首次生成并立即持久化（TC-REG-028/029/031）
@@ -481,6 +493,22 @@ public class RuntimeConfig {
 
     public String getLiveVideoPublishType() { return liveVideoPublishType; }
     public void setLiveVideoPublishType(String liveVideoPublishType) { this.liveVideoPublishType = liveVideoPublishType; }
+
+    public String getLiveSourceMode() { return liveSourceMode; }
+
+    /** 设置直播画面源模式（非法值归一为 auto）并持久化到 live-source-mode.txt。 */
+    public void setLiveSourceMode(String mode) {
+        this.liveSourceMode = normalizeLiveSourceMode(mode);
+        liveConfigStore.saveSourceMode(this.liveSourceMode);
+    }
+
+    /** 归一化直播画面源模式：仅接受 auto/command/video，其余返回 auto。 */
+    public static String normalizeLiveSourceMode(String mode) {
+        if (mode == null) return LIVE_SOURCE_AUTO;
+        String m = mode.trim().toLowerCase();
+        if (LIVE_SOURCE_COMMAND.equals(m) || LIVE_SOURCE_VIDEO.equals(m)) return m;
+        return LIVE_SOURCE_AUTO;
+    }
 
     public String getMediaDir() { return mediaDir; }
     public void setMediaDir(String mediaDir) { this.mediaDir = mediaDir; }

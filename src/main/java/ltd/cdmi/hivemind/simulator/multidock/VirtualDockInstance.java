@@ -34,6 +34,9 @@ import ltd.cdmi.hivemind.simulator.diagnostic.CoverageRecorder;
 import ltd.cdmi.hivemind.simulator.diagnostic.DiagnosticCode;
 import ltd.cdmi.hivemind.simulator.diagnostic.DiagnosticLogRecorder;
 import ltd.cdmi.hivemind.simulator.diagnostic.MessageLogStore;
+import ltd.cdmi.hivemind.simulator.handler.LiveStreamSimulator;
+import ltd.cdmi.hivemind.simulator.media.CommandFeed;
+import ltd.cdmi.hivemind.simulator.media.FfmpegWhipPusher;
 import ltd.cdmi.hivemind.simulator.diagnostic.ProtocolValidator;
 import ltd.cdmi.hivemind.simulator.handler.FlightCommandSimulator;
 import ltd.cdmi.hivemind.simulator.handler.PropertySetHandler;
@@ -168,6 +171,15 @@ public class VirtualDockInstance {
                              String dockSnOverride, String droneSnOverride) {
                 // 多机场配置由 MultiDockStore 统一持久化，不写单机 live-config.json
             }
+            @Override
+            public String loadSourceMode() {
+                // 虚拟机场无视频目录，直播固定推“指令字幕流”（黑底白字逐行显示本机场接收的指令）
+                return RuntimeConfig.LIVE_SOURCE_COMMAND;
+            }
+            @Override
+            public void saveSourceMode(String mode) {
+                // 不写全局 live-source-mode.txt
+            }
         };
 
         RuntimeConfig rc = new RuntimeConfig(mqttProps, instanceProps, memoryConfigStore);
@@ -214,6 +226,8 @@ public class VirtualDockInstance {
         this.remoteDebugSimulator = debugSim;
         this.propertySetHandler = propHandler;
         this.lastSyncedDroneActivated = false;
+        mqttMgr.setCommandFeed(commandFeed);
+        rebuildLiveSimulator();
     }
 
     public void applyClusterConfig(MultiDockStore.ClusterConfig cluster) {
@@ -287,9 +301,53 @@ public class VirtualDockInstance {
         if (RemoteDebugSimulator.isRemoteDebugMethod(method)) {
             return remoteDebugSimulator.handle(method, data, bid);
         }
+        LiveStreamSimulator live = this.liveSimulator;
+        if (live != null && method != null && method.startsWith("live_")) {
+            return live.handle(method, data);
+        }
         // 其余扩展指令在多机场核心闭环模式下返回 result=0 占位，避免平台超时报错
         return Map.of("result", 0);
     }
+
+    // ==================== 直播：指令字幕流 ====================
+
+    /** 本虚拟机场接收指令文本流（跨 buildStack 重建保留，黑底白字直播画面数据源） */
+    private final CommandFeed commandFeed = new CommandFeed();
+    /** 全局 FFmpeg 推流器（与单机场共用 FFmpeg 配置；按 video_id 区分进程，video_id 含 SN 天然唯一） */
+    private volatile FfmpegWhipPusher livePusher;
+    private volatile LiveStreamSimulator liveSimulator;
+
+    /** 注入全局推流器并（重新）构建本机场直播模拟器。 */
+    public synchronized void setLivePusher(FfmpegWhipPusher pusher) {
+        stopLiveStreams();
+        this.livePusher = pusher;
+        rebuildLiveSimulator();
+    }
+
+    private void rebuildLiveSimulator() {
+        FfmpegWhipPusher pusher = this.livePusher;
+        if (pusher == null || runtimeConfig == null) {
+            this.liveSimulator = null;
+            return;
+        }
+        // commandHandler/drcCommandHandler 传 null：不调用 init()，由本类 routeServiceCommand 直接路由 live_* 指令
+        this.liveSimulator = new LiveStreamSimulator(null, null, runtimeConfig, pusher, diagnosticRecorder, commandFeed);
+    }
+
+    private void stopLiveStreams() {
+        LiveStreamSimulator live = this.liveSimulator;
+        if (live != null) {
+            try {
+                live.stopOwnStreams();
+            } catch (Exception e) {
+                log.debug("[多机场 {}] 停止直播推流异常: {}", name, e.getMessage());
+            }
+        }
+    }
+
+    public CommandFeed getCommandFeed() { return commandFeed; }
+
+    public LiveStreamSimulator getLiveSimulator() { return liveSimulator; }
 
     private void publishServiceReply(String method, String tid, String bid, Map<String, Object> output) {
         Map<String, Object> data = new LinkedHashMap<>();
@@ -421,6 +479,7 @@ public class VirtualDockInstance {
         if (state.isOnline()) {
             onlineService.offline();
         }
+        stopLiveStreams();
         mqtt.disconnect();
         state.setPowered(false);
         state.setDroneActivated(false);
@@ -558,6 +617,7 @@ public class VirtualDockInstance {
     }
 
     private void shutdownSchedulers() {
+        stopLiveStreams();
         if (flightCommandSimulator != null) {
             flightCommandSimulator.destroy();
         }

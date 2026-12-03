@@ -31,6 +31,7 @@ import ltd.cdmi.dji.cloudapi.sdk.model.DockModel;
 import ltd.cdmi.dji.cloudapi.sdk.model.RcModel;
 import ltd.cdmi.hivemind.simulator.diagnostic.DiagnosticCode;
 import ltd.cdmi.hivemind.simulator.diagnostic.DiagnosticLogRecorder;
+import ltd.cdmi.hivemind.simulator.media.CommandFeed;
 import ltd.cdmi.hivemind.simulator.media.FfmpegWhipPusher;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -107,11 +108,30 @@ public class LiveStreamSimulator {
                                 DrcCommandHandler drcCommandHandler,
                                 RuntimeConfig runtimeConfig, FfmpegWhipPusher ffmpegPusher,
                                 DiagnosticLogRecorder diagnosticRecorder) {
+        this(commandHandler, drcCommandHandler, runtimeConfig, ffmpegPusher, diagnosticRecorder, null);
+    }
+
+    /**
+     * @param commandFeed 接收指令文本流（指令字幕流画面源）；null 表示不支持指令字幕流，仅推视频文件
+     */
+    @org.springframework.beans.factory.annotation.Autowired
+    public LiveStreamSimulator(ServiceCommandHandler commandHandler,
+                                DrcCommandHandler drcCommandHandler,
+                                RuntimeConfig runtimeConfig, FfmpegWhipPusher ffmpegPusher,
+                                DiagnosticLogRecorder diagnosticRecorder, CommandFeed commandFeed) {
         this.commandHandler = commandHandler;
         this.drcCommandHandler = drcCommandHandler;
         this.runtimeConfig = runtimeConfig;
         this.ffmpegPusher = ffmpegPusher;
         this.diagnosticRecorder = diagnosticRecorder;
+        this.commandFeed = commandFeed;
+    }
+
+    /** 接收指令文本流（可能为 null） */
+    private final CommandFeed commandFeed;
+
+    public CommandFeed getCommandFeed() {
+        return commandFeed;
     }
 
     @PostConstruct
@@ -275,21 +295,51 @@ public class LiveStreamSimulator {
             log.debug("ffmpeg 不支持 {}，videoId={} 仅协议模拟", proto, videoId);
             return new PushAttempt(false, actualUrlType, actualUrl, "ffmpeg 不支持 " + proto);
         }
-        String videoFile = resolveVideoFile(videoId);
-        boolean started = ffmpegPusher.startPush(videoId, actualUrl, videoFile, actualUrlType);
+        String proto = (actualUrlType == FfmpegWhipPusher.URL_TYPE_RTMP) ? "RTMP" : "WHIP";
+        boolean started;
+        boolean commandScreen = shouldUseCommandScreen(videoId);
+        if (commandScreen) {
+            started = ffmpegPusher.startCommandScreenPush(videoId, actualUrl, actualUrlType, commandFeed,
+                    "video_id: " + videoId);
+        } else {
+            String videoFile = resolveVideoFile(videoId, true);
+            started = ffmpegPusher.startPush(videoId, actualUrl, videoFile, actualUrlType);
+        }
+        String sourceDesc = commandScreen ? "指令字幕流" : "视频文件";
         if (started) {
-            String proto = (actualUrlType == FfmpegWhipPusher.URL_TYPE_RTMP) ? "RTMP" : "WHIP";
             if (actualUrlType != urlType) {
-                log.info("{} 真实推流已启动（从 WHIP 降级）: videoId={}", proto, videoId);
+                log.info("{} 真实推流已启动（从 WHIP 降级，画面源={}）: videoId={}", proto, sourceDesc, videoId);
             } else {
-                log.info("{} 真实推流已启动: videoId={}", proto, videoId);
+                log.info("{} 真实推流已启动（画面源={}）: videoId={}", proto, sourceDesc, videoId);
             }
             return new PushAttempt(true, actualUrlType, actualUrl, null);
         } else {
-            String proto = (actualUrlType == FfmpegWhipPusher.URL_TYPE_RTMP) ? "RTMP" : "WHIP";
-            log.warn("{} 真实推流启动失败，降级为协议模拟: videoId={}", proto, videoId);
+            log.warn("{} 真实推流启动失败（画面源={}），降级为协议模拟: videoId={}", proto, sourceDesc, videoId);
             return new PushAttempt(false, actualUrlType, actualUrl, "ffmpeg 推流进程启动失败（详见后端日志/诊断日志）");
         }
+    }
+
+    /**
+     * 判断本次推流是否使用“指令字幕流”（黑底白字逐行显示接收到的指令）。
+     * <ul>
+     *   <li>command：始终使用</li>
+     *   <li>auto（默认）：video-dir 中找不到对应视频文件（含 default.mp4）时使用</li>
+     *   <li>video：从不使用（旧行为）</li>
+     * </ul>
+     * 未注入 {@link CommandFeed} 时（如单元测试的旧构造器）始终走视频文件模式。
+     */
+    private boolean shouldUseCommandScreen(String videoId) {
+        if (commandFeed == null) {
+            return false;
+        }
+        String mode = runtimeConfig.getLiveSourceMode();
+        if (RuntimeConfig.LIVE_SOURCE_COMMAND.equals(mode)) {
+            return true;
+        }
+        if (RuntimeConfig.LIVE_SOURCE_VIDEO.equals(mode)) {
+            return false;
+        }
+        return resolveVideoFile(videoId, false).isEmpty();
     }
 
     /**
@@ -342,7 +392,7 @@ public class LiveStreamSimulator {
      * 找不到时回退到 default.mp4；仍找不到返回空字符串（由调用方降级处理）。</p>
      * <p>配置来源：{@link RuntimeConfig}（yml 提供默认值，前端 REST API 可运行时覆盖）。</p>
      */
-    private String resolveVideoFile(String videoId) {
+    private String resolveVideoFile(String videoId, boolean recordMissing) {
         String dir = runtimeConfig.getLiveVideoDir();
         if (dir == null || dir.isBlank()) {
             return "";
@@ -366,6 +416,9 @@ public class LiveStreamSimulator {
         if (java.nio.file.Files.exists(java.nio.file.Path.of(defaultFile))) {
             log.info("未找到 {}，回退到 default.mp4", primaryFile);
             return defaultFile;
+        }
+        if (!recordMissing) {
+            return "";
         }
         log.warn("视频文件不存在: {} 和 {}，将降级为协议模拟", primaryFile, defaultFile);
         diagnosticRecorder.record(DiagnosticCode.SIMULATOR_FFMPEG_WHIP_NOT_SUPPORTED, ServiceMethod.LIVE_START_PUSH.methodName(),
@@ -510,6 +563,22 @@ public class LiveStreamSimulator {
         }
         markAllPushRecordsStopped();
         ffmpegPusher.stopAll();
+    }
+
+    /**
+     * 仅停止本模拟器自身发起的推流（多机场虚拟机场共享全局 {@link FfmpegWhipPusher}，下线时不能 stopAll 误停其他机场）。
+     */
+    public void stopOwnStreams() {
+        for (LiveStream s : activeStreams) {
+            ffmpegPusher.stopPush(s.videoId());
+        }
+        for (PushRecord r : pushRecords) {
+            if (STATUS_PUSHING.equals(r.status())) {
+                ffmpegPusher.stopPush(r.videoId());
+            }
+        }
+        activeStreams.clear();
+        markAllPushRecordsStopped();
     }
 
     /**

@@ -198,4 +198,38 @@ public class LiveConfigStore {
             log.warn("保存配置失败: {} - {}", configPath, e.getMessage());
         }
     }
+
+    /** 直播推流画面源模式文件名（与 live-config.json 同目录，独立文件避免改动主配置结构） */
+    public static final String SOURCE_MODE_FILE = "live-source-mode.txt";
+
+    /**
+     * 加载直播推流画面源模式（auto/command/video）。
+     * @return 已保存的模式；文件不存在或读取失败返回 null（调用方使用默认值）
+     */
+    public String loadSourceMode() {
+        Path path = configPath.resolveSibling(SOURCE_MODE_FILE);
+        if (!Files.exists(path)) {
+            return null;
+        }
+        try {
+            String mode = Files.readString(path, StandardCharsets.UTF_8).trim();
+            return mode.isEmpty() ? null : mode;
+        } catch (IOException e) {
+            log.warn("加载直播画面源模式失败: {} - {}", path, e.getMessage());
+            return null;
+        }
+    }
+
+    /**
+     * 持久化直播推流画面源模式。写入失败仅告警日志。
+     */
+    public void saveSourceMode(String mode) {
+        Path path = configPath.resolveSibling(SOURCE_MODE_FILE);
+        try {
+            Files.createDirectories(path.getParent());
+            Files.writeString(path, mode != null ? mode : "", StandardCharsets.UTF_8);
+        } catch (IOException e) {
+            log.warn("保存直播画面源模式失败: {} - {}", path, e.getMessage());
+        }
+    }
 }

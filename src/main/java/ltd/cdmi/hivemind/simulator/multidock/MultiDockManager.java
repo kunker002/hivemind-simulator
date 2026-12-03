@@ -59,6 +59,7 @@ public class MultiDockManager {
     private final CoverageRecorder coverageRecorder;
     private final List<DockOsdBuilder> dockBuilders;
     private final List<DroneOsdBuilder> droneBuilders;
+    private volatile ltd.cdmi.hivemind.simulator.media.FfmpegWhipPusher ffmpegPusher;
 
     private final Map<String, VirtualDockInstance> instances = Collections.synchronizedMap(new LinkedHashMap<>());
     private volatile MultiDockStore.ClusterConfig clusterConfig;
@@ -86,6 +87,16 @@ public class MultiDockManager {
         this.droneBuilders = droneBuilders;
     }
 
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setFfmpegPusher(ltd.cdmi.hivemind.simulator.media.FfmpegWhipPusher ffmpegPusher) {
+        this.ffmpegPusher = ffmpegPusher;
+        synchronized (instances) {
+            for (VirtualDockInstance inst : instances.values()) {
+                inst.setLivePusher(ffmpegPusher);
+            }
+        }
+    }
+
     @PostConstruct
     public void init() {
         MultiDockStore.MultiDockSnapshot saved = store.load();
@@ -100,6 +111,9 @@ public class MultiDockManager {
                 try {
                     VirtualDockInstance inst = new VirtualDockInstance(
                             rec, clusterConfig, mqttProps, props, objectMapper, dockTopicSchema, coverageRecorder);
+                    if (ffmpegPusher != null) {
+                        inst.setLivePusher(ffmpegPusher);
+                    }
                     instances.put(inst.getId(), inst);
                 } catch (Exception e) {
                     log.warn("恢复多机场实例失败 id={}, name={}: {}", rec.id(), rec.name(), e.getMessage());
@@ -267,6 +281,9 @@ public class MultiDockManager {
         );
         VirtualDockInstance inst = new VirtualDockInstance(
                 record, clusterConfig, mqttProps, props, objectMapper, dockTopicSchema, coverageRecorder);
+        if (ffmpegPusher != null) {
+            inst.setLivePusher(ffmpegPusher);
+        }
         instances.put(id, inst);
         persist();
         log.info("新增虚拟机场: id={}, name={}, model={}+{}, dockSn={}, loc=({},{},{})",
@@ -331,6 +348,9 @@ public class MultiDockManager {
             );
             VirtualDockInstance inst = new VirtualDockInstance(
                     record, clusterConfig, mqttProps, props, objectMapper, dockTopicSchema, coverageRecorder);
+            if (ffmpegPusher != null) {
+                inst.setLivePusher(ffmpegPusher);
+            }
             instances.put(id, inst);
             created.add(inst.toSummaryMap());
         }
